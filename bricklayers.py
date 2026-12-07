@@ -1037,7 +1037,7 @@ class BrickLayersProcessor:
                 output.append(txt)
         return output
 
-    def travel_to(self, target_state, simulator, feature, loop = None, start_state = None, z = None):
+    def travel_to(self, target_state, simulator, feature, loop = None, start_state = None, z = None, already_retracted: bool = False, leave_retracted: bool = False):
         from_gcode = GCodeLine.from_gcode # faster lookup
         gcodes = []
 
@@ -1055,19 +1055,24 @@ class BrickLayersProcessor:
             move_z = f" Z{z:.2f}"
             hopping_z = f" Z{(z + zhop):.2f}"
 
-        if Point.distance_between_points(start_pos, target_state) < travel_threshold :
+        dist = Point.distance_between_points(start_pos, target_state)
+
+        if dist < travel_threshold and not leave_retracted:
             # Simple Travel - no wipe nor retraction (very close travel)
             move = from_gcode(f"G1 X{target_state.x} Y{target_state.y}{move_z} F{int(simulator.travel_speed)} ; BRICK: Travel (no-retraction)\n") # Simple Move
             gcodes.append(move)
             self.last_travelled_gcode_line = move # last move tracking
             self.last_internalperimeter_xy_line = move
+            if already_retracted and simulator.retraction_length > 0 and simulator.retraction_speed > 0:
+                unret = abs(start_pos.retracted) if getattr(start_pos, "retracted", 0.0) < -0.05 else simulator.retraction_length
+                gcodes.append(from_gcode(f"G1 E{unret:.2f} F{int(simulator.retraction_speed)} ; BRICK: Unretract\n"))
             gcodes.append(from_gcode(f"G1 F{int(target_state.f)} ; BRICK: Feed Rate (no wipe)\n")) # Simple Feed
             return gcodes
 
         # Retraction, Wipe, Travel, Unretraction
-        if simulator.retraction_length > 0 and simulator.retraction_speed > 0:
+        if not already_retracted and simulator.retraction_length > 0 and simulator.retraction_speed > 0:
             # Retraction:
-            if simulator.wipe_speed == 0:
+            if loop is None or simulator.wipe_speed == 0:
                 retraction = simulator.retraction_length
             else:
                 retraction = simulator.retraction_length * self.retract_before_wipe
@@ -1077,19 +1082,23 @@ class BrickLayersProcessor:
             # Wipe:
             if loop is not None and simulator.wipe_speed > 0 and self.retract_before_wipe < 1:
                 gcodes.extend(self.wipe(loop, simulator, feature))
+        elif already_retracted and not leave_retracted and simulator.retraction_length > 0:
+            self.retracted = abs(start_pos.retracted) if getattr(start_pos, "retracted", 0.0) < -0.05 else simulator.retraction_length
 
         # Travel:
-        move = from_gcode(f"G1 X{target_state.x} Y{target_state.y}{hopping_z} F{int(simulator.travel_speed)} ; BRICK: Target Position\n")
+        move = from_gcode(f"G1 X{target_state.x} Y{target_state.y}{hopping_z if dist >= travel_threshold else move_z} F{int(simulator.travel_speed)} ; BRICK: Target Position\n")
         gcodes.append(move)
         self.last_travelled_gcode_line = move # last move tracking
         self.last_internalperimeter_xy_line = move
-        if z is not None:
+        if z is not None and dist >= travel_threshold:
             gcodes.append(from_gcode(f"G1 Z{z:.2f} ; BRICK: Target Position\n"))
         
         # Unretraction:
-        if self.retracted > 0 and simulator.retraction_speed > 0:
+        if not leave_retracted and self.retracted > 0 and simulator.retraction_speed > 0:
             gcodes.append(from_gcode(f"G1 E{self.retracted:.2f} F{int(simulator.retraction_speed)} ; BRICK: Unretract\n"))
             self.retracted = 0 # Cancel the Debt
+        elif leave_retracted:
+            self.retracted = 0
 
         return gcodes
 
@@ -1185,7 +1194,7 @@ class BrickLayersProcessor:
             self.last_internalperimeter_xy_line = move
         gcodes.append(from_gcode(feature.const_wipe_end)) # ";WIPE_END\n"
 
-        self.retracted = self.retracted + total_extrusion_to_retract # Retraction Debt
+        self.retracted = self.retracted + sum(moving_extrusions) # Retraction Debt (exact emitted wipe extrusion)
 
         # TODO: Incorporate the experimental_arcflick 
 
@@ -1521,6 +1530,8 @@ class BrickLayersProcessor:
             concentric_group = 0
             previous_concentric_group = 0
             should_create_moveup = False
+            entry_already_retracted = (getattr(myline.previous, "retracted", 0.0) < -0.05)
+            need_return_m82 = False
 
             deffered[:] = [item for item in deffered if item] # Strip Empty (!!! why)
 
@@ -1563,9 +1574,12 @@ class BrickLayersProcessor:
                             buffer.append(from_gcode(f";{target_z_formated}\n")) # TODO: Will it Break Bambu Studio Preview? They don't use it...
                             buffer.append(from_gcode(f"{feature.const_layer_height}{feature.height:.2f}\n")) # ex: ;HEIGHT:0.2
                             if should_create_moveup:
-                                #buffer.append(from_gcode(f"G1 Z{higher_z_formated} F{int(simulator.travel_speed)} ; BRICK: Z-Hop UP\n"))
-                                buffer.extend(self.travel_to(deffered_line.previous, simulator, feature, None, deffered_line.previous, higher_z))
-                            buffer.append(from_gcode(f"G1 Z{target_z_formated} F{int(simulator.travel_speed)} ; BRICK: Z-Hop Down\n"))
+                                buffer.extend(self.travel_to(deffered_line.previous, simulator, feature, None, myline.previous, target_z, already_retracted=entry_already_retracted))
+                            else:
+                                buffer.append(from_gcode(f"G1 Z{target_z_formated} F{int(simulator.travel_speed)} ; BRICK: Z-Hop Down\n"))
+                                if entry_already_retracted and simulator.retraction_speed > 0:
+                                    unret = abs(myline.previous.retracted)
+                                    buffer.append(from_gcode(f"G1 E{unret:.2f} F{int(simulator.retraction_speed)} ; BRICK: Unretract\n"))
 
                             buffer.append(from_gcode(feature.internal_perimeter_type))
                             buffer.append(from_gcode(f"{simulator.const_width}{deffered_line.current.width:.2f}\n")) # avoid thin lines from the previous layer
@@ -1607,10 +1621,8 @@ class BrickLayersProcessor:
                             #"Cancel Object" Feature, stopping the very last object.
                             buffer.append(from_gcode(f"; stop printing object {current_object.name}\n"))
                         if (is_last_perimeter and is_last_loop and is_last_line and not deffered_line.current.relative_extrusion):
-                            # If the gcode was using absolute extrusion, insert an M82 to return to Absolute Extrusion
-                            buffer.append(from_gcode("M82 ; BRICK: Return to Absolute Extrusion\n"))
-                            # Resets the correct absolute extrusion register for the next feature:
-                            buffer.append(from_gcode(f"G92 E{myline.previous.e} ; BRICK: Resets the Extruder absolute position\n"))
+                            # Defer M82 return until AFTER the final relative-extrusion exit travel_to()
+                            need_return_m82 = True
                         ##########
 
                         if previous_perimeter != perimeter_index:
@@ -1625,11 +1637,17 @@ class BrickLayersProcessor:
         
             deffered.clear() # Clearing the structure
             
-            # Insert a safe point to continue this line:
-            # TODO: Should retract before? Create a custom retraction if the next line starts further away from the end of the last deffered perimeter
-            move = from_gcode(f"G1 X{myline.previous.x} Y{myline.previous.y} F{int(simulator.travel_speed)} ; BRICK: Calculated to next coordinate\n")
-            buffer.append(move)
-            self.last_internalperimeter_xy_line = move
+            # Insert a safe point to continue this line with retraction/wipe if far away:
+            if previous_loop is not None:
+                buffer.extend(self.travel_to(myline.previous, simulator, feature, previous_loop, None, target_z, leave_retracted=entry_already_retracted))
+            else:
+                move = from_gcode(f"G1 X{myline.previous.x} Y{myline.previous.y} F{int(simulator.travel_speed)} ; BRICK: Calculated to next coordinate\n")
+                buffer.append(move)
+                self.last_internalperimeter_xy_line = move
+            if need_return_m82:
+                # If the gcode was using absolute extrusion, return to Absolute Extrusion after exit travel
+                buffer.append(from_gcode("M82 ; BRICK: Return to Absolute Extrusion\n"))
+                buffer.append(from_gcode(f"G92 E{myline.previous.e} ; BRICK: Resets the Extruder absolute position\n"))
             buffer.append(from_gcode(f"G1 F{int(deffered_line.previous.f)} ; BRICK: Feed Rate\n")) # Simple Feed
 
             # TODO: Eliminate double-travels, passing the "buffer_lines" through optimization... EDIT: maybe it is not really necessary...
@@ -1854,6 +1872,8 @@ class BrickLayersProcessor:
                 while group_perimeter and len(group_perimeter[-1]) == 0: # TODO: revise if it still occurs (it was rare)
                     group_perimeter.pop() 
 
+                last_kept_loop = None
+                kept_need_return_m82 = False
                 if len(group_perimeter) > 0:
 
                     ## VERY HELPFUL DEBUG LINE: Shows the lines grouped in LOOPS:
@@ -1883,6 +1903,7 @@ class BrickLayersProcessor:
                         concentric_group = 0
                         previous_concentric_group = 0
                         previous_loop = None
+                        kept_adjusted_xy = False
                         
                         for loop_index, kept_loop in enumerate(kept_loops):
                             is_first_loop = (loop_index == 0)
@@ -1899,6 +1920,7 @@ class BrickLayersProcessor:
                                         #xy_line_to_adjust.gcode = f"G1 X{kept_line.previous.x} Y{kept_line.previous.y} F{int(simulator.travel_speed)} ; BRICK: Travel Fix Level\n"
                                         xy_line_to_adjust.update_xy(kept_line.previous.x, kept_line.previous.y) # BRICK Travel Fix
                                         self.last_noninternalperimeter_xy_line = None
+                                        kept_adjusted_xy = True
                                         #buffer_lines.append(from_gcode(f"G1 Z{feature.z} F{int(simulator.travel_speed)} ; BRICK: Z-Hop Down\n"))
                                     buffer_lines.append(from_gcode(feature.internal_perimeter_type))
                                     buffer_lines.append(from_gcode(f"{feature.const_layer_height}{feature.height}\n"))
@@ -1912,12 +1934,9 @@ class BrickLayersProcessor:
                                     # Creates a Movement to reposition the head in the correct initial position:
                                     if previous_loop is not None:
                                         buffer_lines.extend(self.travel_to(kept_line.previous, simulator, feature, previous_loop, None, feature.z))
-                                        #buffer_lines.extend(self.travel_to(kept_line.previous, simulator, feature, None, kept_line.previous, feature.z))
-                                        pass
                                     else:
-                                        #buffer_lines.append(from_gcode(f"G1 X{kept_line.previous.x} Y{kept_line.previous.y} F{int(simulator.travel_speed)} ; BRICK: Travel\n")) # Simple Move
-                                        #buffer_lines.append(from_gcode(f"G1 F{int(kept_line.previous.f)} ; BRICK: Feed Rate\n")) # Simple Feed
-                                        buffer_lines.extend(self.travel_to(kept_line.previous, simulator, feature, None, kept_line.previous, feature.z))
+                                        start_st = kept_line.previous if kept_adjusted_xy else (self.last_noninternalperimeter_state or kept_line.previous)
+                                        buffer_lines.extend(self.travel_to(kept_line.previous, simulator, feature, None, start_st, feature.z))
                                     # Enforce the Original Feed Rate of the Loop:
                                     buffer_lines.append(from_gcode(f"G1 F{int(kept_line.previous.f)} ; BRICK: Feed Rate\n"))
 
@@ -1930,14 +1949,13 @@ class BrickLayersProcessor:
 
 
                             previous_loop = kept_loop
+                            last_kept_loop = kept_loop
                         
                             previous_concentric_group = concentric_group  # allows to identify when should RETRACT to another non-concentric region of the perimeter 
 
                         if not kept_line.current.relative_extrusion:
-                            # If the gcode was using absolute extrusion, insert an M82 to return to Absolute Extrusion
-                            buffer_lines.append(from_gcode("M82 ; BRICK: Return to Absolute Extrusion\n"))
-                            # Resets the correct absolute extrusion register for the next feature:
-                            buffer_lines.append(from_gcode(f"G92 E{myline.previous.e} ; BRICK: Resets the Extruder absolute position\n"))
+                            # Defer M82 return until AFTER exit travel_to() so retract/wipe E values stay relative
+                            kept_need_return_m82 = True
                         self.last_internalperimeter_state = calculated_line.current
                         #if  myline.previous.width != kept_line.current.width:
                         buffer_lines.append(from_gcode(f"{simulator.const_width}{myline.previous.width}\n"))   # For the Preview
@@ -1950,10 +1968,26 @@ class BrickLayersProcessor:
                         kept_loops.clear() # Just to be sure, clear at the end
 
                 if feature.layer >= start_at_layer and feature.layer not in layers_to_ignore:
-                    # Generates a movement to where the next feature should begin, based on the state calculated from simulating the state:
-                    # TODO: Perform the motion with a Retraction or even better: a Wipe
-                    buffer_lines.append(from_gcode(f"G1 X{myline.previous.x} Y{myline.previous.y} F{int(simulator.travel_speed)} ; BRICK: Calculated to next coordinate\n"))
+                    # Generates a movement to where the next feature should begin, with retraction/wipe if far away:
+                    if last_kept_loop is not None:
+                        buffer_lines.extend(self.travel_to(myline.previous, simulator, feature, last_kept_loop, None, feature.z))
+                    elif self.last_noninternalperimeter_state is not None:
+                        kept_already_ret = (getattr(self.last_noninternalperimeter_state, "retracted", 0.0) < -0.05)
+                        if not myline.previous.relative_extrusion and not kept_need_return_m82:
+                            buffer_lines.append(from_gcode("M83 ; BRICK: Relative Extrusion for exit travel\n"))
+                            kept_need_return_m82 = True
+                        buffer_lines.extend(self.travel_to(myline.previous, simulator, feature, None, self.last_noninternalperimeter_state, feature.z, already_retracted=kept_already_ret, leave_retracted=kept_already_ret))
+                    else:
+                        buffer_lines.append(from_gcode(f"G1 X{myline.previous.x} Y{myline.previous.y} F{int(simulator.travel_speed)} ; BRICK: Calculated to next coordinate\n"))
+                    if kept_need_return_m82:
+                        buffer_lines.append(from_gcode("M82 ; BRICK: Return to Absolute Extrusion\n"))
+                        buffer_lines.append(from_gcode(f"G92 E{myline.previous.e} ; BRICK: Resets the Extruder absolute position\n"))
+                        kept_need_return_m82 = False
                     buffer_lines.append(from_gcode(f"G1 F{int(myline.previous.f)} ; BRICK: Feed Rate\n")) # Simple Feed
+                elif kept_need_return_m82:
+                    buffer_lines.append(from_gcode("M82 ; BRICK: Return to Absolute Extrusion\n"))
+                    buffer_lines.append(from_gcode(f"G92 E{myline.previous.e} ; BRICK: Resets the Extruder absolute position\n"))
+                    kept_need_return_m82 = False
             
                 if special_accel_command:
                     # Centauri Carbon, FLSUN, BambuLab... have special commands that must be preserved before ;TYPE: External perimeter
@@ -2013,7 +2047,7 @@ class BrickLayersProcessor:
                     buffer_lines.append(myline)
 
                 self.last_noninternalperimeter_state = current_state
-                if simulator.moved_in_xy:
+                if simulator.moved_in_xy and not feature.wiping:
                     myline.current = current_state
                     self.last_noninternalperimeter_xy_line = myline
 

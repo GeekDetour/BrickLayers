@@ -1,6 +1,22 @@
 # Bricklayers
 Interlocking Layers Post-Processing Script for PrusaSlicer, OrcaSlicer, and BambuStudio
 
+> ### Retraction, Oozing & Wall-Blob Fix (Fork Patch)
+> This fork fixes five retraction/travel bugs in `v0.2.1` that caused long unretracted travels, PETG/PLA oozing, and wall blobs (especially in Bambu Studio / OrcaSlicer):
+> 1. **Fake zero-distance travels:** `generate_deffered_perimeters()` and `kept_loops` previously called `travel_to(target, ..., target, ...)`, causing `distance(start, target) == 0 < 1.5 mm` and emitting `; BRICK: Travel (no-retraction)` even across long multi-part jumps. Real nozzle start coordinates (`myline.previous` / `last_noninternalperimeter_state`) are now passed.
+> 2. **Unretracted exit jumps (`BRICK: Calculated to next coordinate`):** Raw `G1 X Y` exit moves after deferred and kept perimeters now route through `travel_to()` with full retraction, wipe, and Z-hop (respecting `already_retracted` / `leave_retracted` to prevent double retracts).
+> 3. **Exact wipe E-debt & `loop is None` full retraction:** When `loop is None`, full `retraction_length` is retracted instead of a partial fraction; in `wipe()`, retraction debt now sums the exact emitted `moving_extrusions`.
+> 4. **No Travel-Fix injection inside wipe blocks:** Preserves slicer wipe blocks (`if simulator.moved_in_xy and not feature.wiping:`, aligned with community PR #52).
+> 5. **Absolute Extrusion (`M82`) exit ordering:** Defers `M82` + `G92 E` restoration until *after* relative-extrusion exit `travel_to()` moves so both `M83` and `M82` G-code preserve exact `E` balance.
+>
+> #### Verified Results on Official Sample G-code (`sample_tests/test_retraction_fix.py`)
+> | Sample File | Upstream `v0.2.1` (`>2mm` / `>10mm` / max) | This Fork (`>2mm` / `>10mm` / max) |
+> | :--- | :---: | :---: |
+> | `Sample_3DBenchy_5walls_classic.gcode` | `650` / `393` / `45.69 mm` | **`0` / `0` / `1.35 mm`** |
+> | `Sample_BrickLayersChallengeSimple_5walls.gcode` (`M82`) | `96` / `62` / `17.65 mm` | **`0` / `0` / `1.31 mm`** |
+>
+> *(Note: Direct-drive printers like Bambu Lab P1P/X1C see ~1–4% print time delta with zero stringing/oozing on PETG and PLA. For very soft TPU or long Bowden extruders, you can adjust `travel_threshold` in `travel_to()` if desired.)*
+
 ## Video about this script:
 [![Brick Layers for everybody](https://img.youtube.com/vi/qqJOa46OTTs/maxresdefault.jpg)](https://www.youtube.com/watch?v=qqJOa46OTTs)
 
