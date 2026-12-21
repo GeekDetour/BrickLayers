@@ -63,6 +63,12 @@ You must **disable** `"Supports binary G-code"` in **Printers → General → Fi
 
 The Binary G-code format is **incompatible with post-processing scripts**.
 
+### **Z contouring**
+When OrcaSlicer Z contouring (`zaa_enabled`) is enabled, BrickLayers leaves internal-perimeter loops with variable-Z extrusion unchanged and at their original layer. Other loops on the same layer can still be redistributed, including into the half-height brick layer below.
+
+### **Protecting sloped surfaces**
+BrickLayers makes a preliminary pass to record each layer's closed external-perimeter outlines. Before moving a loop to a half-height layer, it checks that the loop stays inside the following layer's outline with clearance for the bead; otherwise, the loop stays on its original layer. This conservative check helps prevent brick layers from protruding through narrowing sloped surfaces, such as a hemisphere. If a following-layer outline is unavailable, BrickLayers leaves the loop in place.
+
 ---
 
 # How to see the Preview?

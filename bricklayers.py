@@ -272,7 +272,7 @@ class GCodeLine:
     """Encapusates one GCode line, plus print states and a reference to which Printing Object the line belongs
     It can contain a calculated `looporder` and concentric loops have the same 'contentric_grop' number
     """
-    __slots__ = ('gcode', 'previous', 'current', 'object', 'looporder', 'concentric_group')
+    __slots__ = ('gcode', 'previous', 'current', 'object', 'looporder', 'concentric_group', 'layer')
 
     regex_x = re.compile(r'X[-+]?[0-9]*\.?[0-9]+')
     regex_y = re.compile(r'Y[-+]?[0-9]*\.?[0-9]+')
@@ -285,6 +285,7 @@ class GCodeLine:
         self.object = object_ref  # Stores a reference (pointer) to ObjectEntry
         self.looporder = looporder
         self.concentric_group = concentric_group
+        self.layer = None
 
     def __repr__(self):
         return (f"GCodeLine(command='{self.gcode}', "
@@ -968,10 +969,226 @@ class BrickLayersProcessor:
         self.last_noninternalperimeter_xy_line = None # Used to re-conciliate the moved lines to their new surroundings
         self.header_info = {} # Any text to be included at the beginning of the exported file
         self.enable_header = False # If turned false, won't output the Bricklayers header information to the file
+        self.z_contouring_enabled = False
+        self.surface_envelopes = None
+
+    def detect_z_contouring_settings(self, line: str):
+        """Detect OrcaSlicer Z-contouring (ZAA) settings from G-code comments."""
+        match = re.match(r"^\s*;\s*(zaa_[a-z0-9_]+)\s*[:=]\s*(.*?)\s*$", line, re.IGNORECASE)
+        if not match:
+            return
+
+        if match.group(1).lower() == "zaa_enabled":
+            raw_value = match.group(2).strip().lower()
+            self.z_contouring_enabled = raw_value in ("1", "true", "yes", "on")
 
     def set_progress_callback(self, callback: Callable[[dict], None]):
         """Sets the progress callback function."""
         self.progress_callback = callback
+
+    @staticmethod
+    def collect_surface_envelopes(gcode_stream):
+        """Collect closed external-perimeter polygons, grouped by layer and object."""
+        from array import array
+
+        feature = GCodeFeature()
+        simulator = GCodeSimulator()
+        envelopes = {}
+        ring = None
+        ring_layer = None
+        ring_object = None
+
+        def finish_ring():
+            nonlocal ring, ring_layer, ring_object
+            if ring is not None and len(ring) >= 8:
+                start_x, start_y = ring[0], ring[1]
+                end_x, end_y = ring[-2], ring[-1]
+                if math.hypot(end_x - start_x, end_y - start_y) <= 0.25:
+                    ring[-2:] = array("d", (start_x, start_y))
+                    layer_envelopes = envelopes.setdefault(ring_layer, {})
+                    layer_envelopes.setdefault(ring_object, []).append(ring)
+            ring = None
+            ring_layer = None
+            ring_object = None
+
+        for line in gcode_stream:
+            previous_state = simulator.get_state()
+            simulator.parse_gcode_line(line)
+            feature.parse_gcode_line(line)
+            object_name = feature.current_object.name if feature.current_object is not None else None
+
+            if ring is not None and (
+                not feature.external_perimeter
+                or feature.layer != ring_layer
+                or object_name != ring_object
+            ):
+                finish_ring()
+
+            command = line.partition(";")[0].strip().split(maxsplit=1)
+            is_motion = bool(command and command[0] in ("G0", "G1", "G2", "G3"))
+            if (
+                feature.external_perimeter
+                and is_motion
+                and simulator.is_extruding
+                and simulator.is_moving
+            ):
+                if ring is None:
+                    ring = array("d", (previous_state.x, previous_state.y))
+                    ring_layer = feature.layer
+                    ring_object = object_name
+                ring.extend((simulator.x, simulator.y))
+
+        finish_ring()
+        for layer_envelopes in envelopes.values():
+            for object_name, polygons in layer_envelopes.items():
+                layer_envelopes[object_name] = BrickLayersProcessor.prepare_surface_envelope(polygons)
+        return envelopes
+
+    @staticmethod
+    def prepare_surface_envelope(polygons):
+        """Index outline edges by Y band for fast containment and clearance checks."""
+        band_height = 2.0
+        edges = []
+        y_bands = {}
+        min_x = min_y = float("inf")
+        max_x = max_y = float("-inf")
+
+        for polygon in polygons:
+            point_count = len(polygon) // 2
+            for index in range(point_count - 1):
+                x1, y1 = polygon[index * 2], polygon[index * 2 + 1]
+                x2, y2 = polygon[(index + 1) * 2], polygon[(index + 1) * 2 + 1]
+                edge_id = len(edges)
+                edges.append((x1, y1, x2, y2))
+                min_x = min(min_x, x1, x2)
+                max_x = max(max_x, x1, x2)
+                min_y = min(min_y, y1, y2)
+                max_y = max(max_y, y1, y2)
+
+                first_band = math.floor(min(y1, y2) / band_height)
+                last_band = math.floor(max(y1, y2) / band_height)
+                for band in range(first_band, last_band + 1):
+                    y_bands.setdefault(band, []).append(edge_id)
+
+        return {
+            "edges": edges,
+            "y_bands": y_bands,
+            "band_height": band_height,
+            "bounds": (min_x, min_y, max_x, max_y),
+        }
+
+    @staticmethod
+    def point_inside_surface_envelope(x: float, y: float, envelope, clearance: float) -> bool:
+        """Check material-side containment and bead clearance using nearby outline edges."""
+        edges = envelope["edges"]
+        if not edges:
+            return False
+
+        min_x, min_y, max_x, max_y = envelope["bounds"]
+        if x < min_x or x > max_x or y < min_y or y > max_y:
+            return False
+
+        band_height = envelope["band_height"]
+        y_bands = envelope["y_bands"]
+        inside = False
+        for edge_id in y_bands.get(math.floor(y / band_height), ()):
+            x1, y1, x2, y2 = edges[edge_id]
+            if (y1 > y) != (y2 > y):
+                crossing_x = x1 + (y - y1) * (x2 - x1) / (y2 - y1)
+                if x < crossing_x:
+                    inside = not inside
+
+        if not inside:
+            return False
+
+        clearance_squared = clearance * clearance
+        first_band = math.floor((y - clearance) / band_height)
+        last_band = math.floor((y + clearance) / band_height)
+        for band in range(first_band, last_band + 1):
+            for edge_id in y_bands.get(band, ()):
+                x1, y1, x2, y2 = edges[edge_id]
+                if (
+                    max(x1, x2) < x - clearance
+                    or min(x1, x2) > x + clearance
+                    or max(y1, y2) < y - clearance
+                    or min(y1, y2) > y + clearance
+                ):
+                    continue
+
+                dx = x2 - x1
+                dy = y2 - y1
+                segment_length_squared = dx * dx + dy * dy
+                if segment_length_squared:
+                    projection = max(0.0, min(1.0, ((x - x1) * dx + (y - y1) * dy) / segment_length_squared))
+                    nearest_x = x1 + projection * dx
+                    nearest_y = y1 + projection * dy
+                else:
+                    nearest_x, nearest_y = x1, y1
+
+                if (x - nearest_x) ** 2 + (y - nearest_y) ** 2 < clearance_squared:
+                    return False
+
+        return True
+
+    def loop_fits_next_layer(self, loop) -> bool:
+        """Only raise a loop when it fits inside the next layer's outline."""
+        if self.surface_envelopes is None or not loop or loop[0].layer is None:
+            return True
+
+        layer_envelopes = self.surface_envelopes.get(loop[0].layer + 1)
+        if not layer_envelopes:
+            return False
+
+        object_name = loop[0].object.name if loop[0].object is not None else None
+        polygons = layer_envelopes.get(object_name)
+        if not polygons:
+            return False
+
+        for line in loop:
+            if (
+                line.previous is None
+                or line.current is None
+                or not line.current.is_extruding
+                or not line.current.is_moving
+            ):
+                continue
+
+            start = line.previous
+            end = line.current
+            length = math.hypot(end.x - start.x, end.y - start.y)
+            width = end.width if end.width > 0 else start.width
+            clearance = max(width / 2.0, 0.2)
+            sample_spacing = max(min(width / 2.0, 0.25), 0.1)
+            sample_count = max(1, math.ceil(length / sample_spacing))
+
+            for sample in range(sample_count + 1):
+                fraction = sample / sample_count
+                x = start.x + (end.x - start.x) * fraction
+                y = start.y + (end.y - start.y) * fraction
+                if not self.point_inside_surface_envelope(x, y, polygons, clearance):
+                    return False
+
+        return True
+
+    @staticmethod
+    def loop_has_z_contouring(loop, nominal_z: Optional[float] = None) -> bool:
+        """Return whether a loop has non-planar extrusion or a Z offset from its layer."""
+        for line in loop:
+            if (
+                line.previous is not None
+                and line.current is not None
+                and line.current.is_extruding
+                and line.current.is_moving
+                and (
+                    abs(line.current.z - line.previous.z) > 0.001
+                    or (
+                        nominal_z is not None
+                        and abs(line.current.z - nominal_z) > 0.001
+                    )
+                )
+            ):
+                return True
+        return False
 
     # Processing Progress:
     # Which is delegated to an external function
@@ -1522,15 +1739,16 @@ class BrickLayersProcessor:
             previous_concentric_group = 0
             should_create_moveup = False
 
-            deffered[:] = [item for item in deffered if item] # Strip Empty (!!! why)
+            deffered[:] = [[loop for loop in perimeter if loop] for perimeter in deffered]
+            deffered[:] = [perimeter for perimeter in deffered if perimeter]
+            if not deffered:
+                return
 
             # Iterate through the deffered_perimeters and add lines to the buffer_lines;
             for perimeter_index, deffered_perimeter in enumerate(deffered):
                 is_first_perimeter = (perimeter_index == 0)
                 is_last_perimeter = (perimeter_index == len(deffered) - 1)
                 new_perimeter = True
-                # This fixed some very weird fenomenom of empty deffered perimeters that I don't understand yet what caused (on 3D Benchy, height 25mm, classic generator)
-                deffered_perimeter[:] = [item for item in deffered_perimeter if item] # Strips Empty lists (TODO: investigate what generates empty lists it some layers)
 
                 for loop_index, deffered_loop in enumerate(deffered_perimeter):
                     is_first_loop = (loop_index == 0)
@@ -1703,6 +1921,8 @@ class BrickLayersProcessor:
             #
             #   Settings header:
             #
+            self.detect_z_contouring_settings(line)
+
             if still_in_header:
                 if line.startswith(";TYPE:Custom"):
                     still_in_header = False
@@ -1722,7 +1942,7 @@ class BrickLayersProcessor:
 
             myline = from_gcode(line) # Data Structure containing the GCODE ("content") of the current line
             myline.object = feature.current_object
-
+            myline.layer = feature.layer
 
             if feature.layer == start_at_layer:
                 extrusion_multiplier = first_layer_multiplier
@@ -1867,7 +2087,15 @@ class BrickLayersProcessor:
     
                     if not self.justcalculate:
                         for pos, to_move in enumerate(moving_sequence):
-                            if to_move:
+                            candidate_loop = group_perimeter[pos]
+                            if (
+                                to_move
+                                and self.loop_fits_next_layer(candidate_loop)
+                                and not (
+                                    self.z_contouring_enabled
+                                    and BrickLayersProcessor.loop_has_z_contouring(candidate_loop, feature.z)
+                                )
+                            ):
                                 temp_list.append(group_perimeter[pos])
                             else:
                                 kept_loops.append(group_perimeter[pos])
@@ -1886,6 +2114,37 @@ class BrickLayersProcessor:
                         
                         for loop_index, kept_loop in enumerate(kept_loops):
                             is_first_loop = (loop_index == 0)
+                            loop_is_contoured = (
+                                self.z_contouring_enabled
+                                and BrickLayersProcessor.loop_has_z_contouring(kept_loop, feature.z)
+                            )
+
+                            if loop_is_contoured:
+                                first_line = kept_loop[0]
+                                if is_first_loop:
+                                    buffer_lines.append(from_gcode(feature.internal_perimeter_type))
+                                    buffer_lines.append(from_gcode(f"{feature.const_layer_height}{feature.height}\n"))
+                                buffer_lines.extend(
+                                    self.travel_to(
+                                        first_line.previous,
+                                        simulator,
+                                        feature,
+                                        previous_loop,
+                                        first_line.previous if previous_loop is None else None,
+                                        first_line.previous.z,
+                                    )
+                                )
+                                if not first_line.previous.relative_extrusion:
+                                    buffer_lines.append(from_gcode("M82 ; BRICK: Preserve Z-contoured extrusion mode\n"))
+                                    buffer_lines.append(from_gcode(f"G92 E{first_line.previous.e} ; BRICK: Preserve Z-contoured extrusion position\n"))
+                                else:
+                                    buffer_lines.append(from_gcode("M83 ; BRICK: Preserve Z-contoured extrusion mode\n"))
+                                buffer_lines.extend(kept_loop)
+                                if not kept_loop[-1].current.relative_extrusion:
+                                    buffer_lines.append(from_gcode("M82 ; BRICK: Restore Z-contoured extrusion mode\n"))
+                                    buffer_lines.append(from_gcode(f"G92 E{kept_loop[-1].current.e} ; BRICK: Restore Z-contoured extrusion position\n"))
+                                previous_loop = kept_loop
+                                continue
 
                             for line_index, kept_line in enumerate(kept_loop):
                                 is_first_line = (line_index == 0)
@@ -2453,6 +2712,9 @@ Argument names are case-insensitive, so:
         logger.debug(final_output_file)
 
         input_file_size = os.path.getsize(input_file)
+
+        with open(input_file, 'r', encoding="utf8", newline="", opener=gcode_opener) as envelope_file:
+            processor.surface_envelopes = processor.collect_surface_envelopes(envelope_file)
 
         if verbosity > 0:
             # Setup optional memory tracking
