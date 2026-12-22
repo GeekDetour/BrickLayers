@@ -58,10 +58,25 @@ But on **Orca Slicer** and **Bambu Studio** forks, Arachne sometimes creates orp
 ### **Disable Arc fitting** (for now)
 The plan, from the beginning, is to support ARC. But it's not completely done yet - it needs an algorithm to calculate Bounding Boxes of the exact area an arc of any arbitrary angle occupies, ideally without making the script much slower.
 
+### **Avoid Crossing Walls**
+BrickLayers records OrcaSlicer's non-extruding travel waypoints and wipe paths, excluding the first three layers and travel after the final extrusion. Waypoints are scoped to each object instance, and travel between objects is not reused as an intra-object route. With **By Layer** sequencing, BrickLayers wipes 3 mm along the outgoing path, lifts and retracts, then crosses directly to the next object. If a recorded network cannot connect a same-object travel, BrickLayers falls back to a direct travel, so Avoid Crossing Walls is not guaranteed for those unmatched routes.
+
+### **Preserve top layers**
+Use `-ignoreTopLayers N` to leave the final `N` layers of every object/instance unchanged by BrickLayers, including with **By Object** sequencing. For example, `-ignoreTopLayers 3` preserves the top three layers of each object; the default is `0`.
+
 ### **Binary G-code** on Prusa Slicer:
 You must **disable** `"Supports binary G-code"` in **Printers → General → Firmware** (Expert Mode)
 
 The Binary G-code format is **incompatible with post-processing scripts**.
+
+### **Z contouring**
+When OrcaSlicer Z contouring (`zaa_enabled`) is enabled, BrickLayers leaves internal-perimeter loops with variable-Z extrusion unchanged and at their original layer. Other loops on the same layer can still be redistributed, including into the half-height brick layer below.
+
+### **Protecting sloped surfaces**
+BrickLayers makes a preliminary pass to record each layer's closed external-perimeter outlines. Before moving a loop to a half-height layer, it checks that the loop stays inside the following layer's outline with clearance for the bead; otherwise, the loop stays on its original layer. This conservative check helps prevent brick layers from protruding through narrowing sloped surfaces, such as a hemisphere. If a following-layer outline is unavailable, BrickLayers leaves the loop in place.
+
+### **Print infill first**
+BrickLayers currently skips processing and preserves the original G-code when OrcaSlicer's `is_infill_first` setting is enabled. It prints a warning recommending that you disable **Print infill first** to use BrickLayers.
 
 ---
 

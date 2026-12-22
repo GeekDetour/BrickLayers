@@ -272,7 +272,7 @@ class GCodeLine:
     """Encapusates one GCode line, plus print states and a reference to which Printing Object the line belongs
     It can contain a calculated `looporder` and concentric loops have the same 'contentric_grop' number
     """
-    __slots__ = ('gcode', 'previous', 'current', 'object', 'looporder', 'concentric_group')
+    __slots__ = ('gcode', 'previous', 'current', 'object', 'looporder', 'concentric_group', 'layer')
 
     regex_x = re.compile(r'X[-+]?[0-9]*\.?[0-9]+')
     regex_y = re.compile(r'Y[-+]?[0-9]*\.?[0-9]+')
@@ -285,6 +285,7 @@ class GCodeLine:
         self.object = object_ref  # Stores a reference (pointer) to ObjectEntry
         self.looporder = looporder
         self.concentric_group = concentric_group
+        self.layer = None
 
     def __repr__(self):
         return (f"GCodeLine(command='{self.gcode}', "
@@ -330,7 +331,7 @@ class GCodeFeature:
     - Wiping operations are handled by tracking their start and end points.
     - When the print ends (`;END of PRINT`), the state resets accordingly.
     """
-    __slots__ = ('layer', 'z', 'height', 'layer_change', 'current_object', 'current_type', 'last_type', 'overhang_perimeter', 'internal_perimeter', 'external_perimeter', 'justgotinside_internal_perimeter', 'justleft_internal_perimeter', 'justgotinside_external_perimeter', 'just_changed_type', 'wiping', 'wipe_willfinish', 'wipe_justfinished', 'capture_height')
+    __slots__ = ('layer', 'z', 'height', 'layer_change', 'current_object', 'pending_object_alias', 'current_type', 'last_type', 'overhang_perimeter', 'internal_perimeter', 'external_perimeter', 'justgotinside_internal_perimeter', 'justleft_internal_perimeter', 'justgotinside_external_perimeter', 'just_changed_type', 'wiping', 'wipe_willfinish', 'wipe_justfinished', 'capture_height')
     
     DEF_TYPES = (";TYPE:", "; FEATURE: ") # tupple, for line.startswith
     DEF_INNERPERIMETERS = {"Perimeter", "Inner wall"} # set, for fast equality check
@@ -367,6 +368,7 @@ class GCodeFeature:
         self.height = 0.0
         self.layer_change = False
         self.current_object: Optional[ObjectEntry] = None
+        self.pending_object_alias = None
         self.current_type = ""
         self.last_type = ""
         self.overhang_perimeter = False
@@ -477,15 +479,21 @@ class GCodeFeature:
             # Captures the right 'start object' flavor used in the file being parsed
             if self.const_printingobject_start is None:
                 type(self).const_printingobject_start = prefix
-            # Assigns a pointer to the lastly object being printed:
-            self.current_object = ObjectEntry.entry_from_name(object_name)
+            if prefix == self.DEF_START_PRINTING_OBJECTS[0]:
+                self.pending_object_alias = object_name
+                self.current_object = ObjectEntry.entry_from_name(object_name)
+            elif self.pending_object_alias is not None:
+                self.pending_object_alias = None
+            else:
+                self.current_object = ObjectEntry.entry_from_name(object_name)
 
-        elif self.const_printingobject_stop is None and strippedline.startswith(self.DEF_STOP_PRINTING_OBJECTS):
-            # Just captures the right 'stop object' flavor used in the file being parsed
-            for prefix in self.DEF_STOP_PRINTING_OBJECTS:
-                if strippedline.startswith(prefix):
-                    break
-            type(self).const_printingobject_stop = prefix
+        elif strippedline.startswith(self.DEF_STOP_PRINTING_OBJECTS):
+            if self.const_printingobject_stop is None:
+                for prefix in self.DEF_STOP_PRINTING_OBJECTS:
+                    if strippedline.startswith(prefix):
+                        type(self).const_printingobject_stop = prefix
+                        break
+            self.pending_object_alias = None
 
         elif strippedline in self.DEF_LAYERCHANGES:
             if self.const_layer_change is None:
@@ -807,12 +815,11 @@ class GCodeSimulator:
 
 class LoopNode:
     """Temporary structure to track nesting relationships of LOOPS during processing."""
-    __slots__ = ('around_hole', 'depth', 'boundingbox', 'order', 'looplines', 'kids')
+    __slots__ = ('depth', 'boundingbox', 'order', 'looplines', 'kids')
 
     concentric = 0  # Centralized variable to be incremented, so every group of tightly nested loops have the same one. No branch should have the same number.
 
     def __init__(self, order, boundingbox, looplines):
-        self.around_hole = False
         self.depth = 0  # Assigned later
         self.boundingbox = boundingbox
         self.order = order  # The index of the original groups list, to be able to elaborate a 'moving' list based on that order.
@@ -824,46 +831,21 @@ class LoopNode:
             LoopNode.concentric += 1
             myconcentric = LoopNode.concentric
 
-        self.depth = depth 
-
-        total_kids = len(self.kids)
-        if total_kids == 1:
-            # use the same concentric as the parent node:
-            kid_depth = self.kids[0].propagate(boolean_list, depth + 1, LoopNode.concentric)
-        elif total_kids > 1:
-            for kid in self.kids: 
-                LoopNode.concentric += 1 # Increment the unique counter
-                kid_depth = kid.propagate(boolean_list, depth + 1, LoopNode.concentric) # Each branch needs a unique number
-        
-        if self.around_hole:
-            if total_kids == 0:
-                # Around a hole, this is the loop closest to the external perimeter:
-                self.depth = 0
-                depth = 0
-            elif kid_depth is not None: #TODO: investigate cases in which a hole would not return depth
-                self.depth = kid_depth
-                depth = kid_depth
-
-        # Update boolean list based on depth rule
-        if (depth + 1) % 2:
-            boolean_list[self.order] = True
-
-        # This is the real place these values will change things:
+        self.depth = depth
+        boolean_list[self.order] = depth % 2 == 1 or (depth == 0 and not self.kids)
         for line in self.looplines:
-            line.looporder = depth  # `looporder`: property of a "GCodeLine" instance
-            line.concentric_group = myconcentric  # `concentric_group`: property of "GCodeLine"
+            line.looporder = depth
+            line.concentric_group = myconcentric
 
-        if self.around_hole:
-            return depth + 1
+        for kid in self.kids:
+            if len(self.kids) > 1:
+                LoopNode.concentric += 1
+                myconcentric = LoopNode.concentric
+            kid.propagate(boolean_list, depth + 1, myconcentric)
 
   
     def __repr__(self):
-        keys_to_include = {"gcode"}
-        return (f"LoopNode(around_hole={self.around_hole} , order={self.order}, depth={self.depth}, "
-                f"kids={self.kids}, "
-                f"looplines={len(self.looplines)}" # [line.gcode for line in self.looplines]
-                #f"looplines={brick_to_serializable(self.looplines, keys_to_include)}"
-                )
+        return f"LoopNode(order={self.order}, depth={self.depth}, kids={self.kids}, looplines={len(self.looplines)})"
 
 
 
@@ -889,7 +871,6 @@ def brick_to_serializable(obj, keys_to_include=None):
     # Serializes LoopNode:
     elif isinstance(obj, LoopNode):
         return {
-            "around_hole": obj.around_hole,
             "order": obj.order,
             "depth": obj.depth,
             "kids": [brick_to_serializable(kid, keys_to_include) for kid in obj.kids],  # Recursively serialize kids
@@ -947,10 +928,16 @@ class BrickLayersProcessor:
 
     Optimized for efficiency using **line-by-line processing**, for processing Big Gcode files
     """
-    def __init__(self, extrusion_global_multiplier: float = 1.05, start_at_layer: int = 3, layers_to_ignore = None, verbosity: int = 0, progress_callback: Optional[Callable[[dict], None]] = None):
+    def __init__(self, extrusion_global_multiplier: float = 1.05, start_at_layer: int = 3, layers_to_ignore = None, verbosity: int = 0, progress_callback: Optional[Callable[[dict], None]] = None, top_layers_to_ignore: int = 0):
         self.extrusion_global_multiplier = extrusion_global_multiplier
         self.start_at_layer = start_at_layer
         self.layers_to_ignore = layers_to_ignore
+        if top_layers_to_ignore < 0:
+            raise ValueError("top_layers_to_ignore cannot be negative")
+        self.top_layers_to_ignore = top_layers_to_ignore
+        self.last_layer_index = None
+        self.last_layer_to_process = None
+        self.last_layer_to_process_by_object = {}
         self.verbosity = verbosity
         self.progress_callback = progress_callback
         self.yield_objects = False
@@ -968,10 +955,637 @@ class BrickLayersProcessor:
         self.last_noninternalperimeter_xy_line = None # Used to re-conciliate the moved lines to their new surroundings
         self.header_info = {} # Any text to be included at the beginning of the exported file
         self.enable_header = False # If turned false, won't output the Bricklayers header information to the file
+        self.z_contouring_enabled = False
+        self.surface_envelopes = None
+        self.infill_first_enabled = False
+        self.travel_graph = {}
+        self.travel_graph_components = {}
+        self.travel_graph_bins = {}
+        self.travel_edges = []
+        self.travel_edge_bins = {}
+        self.travel_route_cache = {}
+        self.travel_graph_bin_size = 0.5
+        self.object_travel_routers = {}
+        self.print_sequence = "by layer"
+
+    def detect_z_contouring_settings(self, line: str):
+        """Detect OrcaSlicer Z-contouring (ZAA) settings from G-code comments."""
+        match = re.match(r"^\s*;\s*(zaa_[a-z0-9_]+)\s*[:=]\s*(.*?)\s*$", line, re.IGNORECASE)
+        if not match:
+            return
+
+        if match.group(1).lower() == "zaa_enabled":
+            raw_value = match.group(2).strip().lower()
+            self.z_contouring_enabled = raw_value in ("1", "true", "yes", "on")
+
+    def detect_infill_first_setting(self, line: str):
+        """Detect the slicer's infill-first setting from G-code metadata."""
+        match = re.match(r"^\s*;\s*(?:is_)?infill_first\s*[:=]\s*(.*?)\s*$", line, re.IGNORECASE)
+        if match:
+            self.infill_first_enabled = match.group(1).strip().lower() in ("1", "true", "yes", "on")
+
+    def detect_print_sequence_setting(self, line: str):
+        match = re.match(r"^\s*;\s*print_sequence\s*[:=]\s*(.*?)\s*$", line, re.IGNORECASE)
+        if match:
+            sequence = match.group(1).strip().lower()
+            if sequence in ("by object", "by layer"):
+                self.print_sequence = sequence
 
     def set_progress_callback(self, callback: Callable[[dict], None]):
         """Sets the progress callback function."""
         self.progress_callback = callback
+
+    def should_process_layer(self, layer, layers_to_ignore=(), object_name=None):
+        last_layer_to_process = self.last_layer_to_process
+        if object_name is not None:
+            last_layer_to_process = self.last_layer_to_process_by_object.get(
+                object_name, last_layer_to_process
+            )
+        return (
+            layer >= self.start_at_layer
+            and layer not in layers_to_ignore
+            and (last_layer_to_process is None or layer <= last_layer_to_process)
+        )
+
+    def collect_surface_envelopes(self, gcode_stream):
+        """Collect closed external-perimeter polygons, grouped by layer and object."""
+        from array import array
+
+        self.last_layer_index = None
+        self.last_layer_to_process = None
+        self.last_layer_to_process_by_object.clear()
+        self.travel_graph.clear()
+        self.travel_graph_components.clear()
+        self.travel_graph_bins.clear()
+        self.travel_edges.clear()
+        self.travel_edge_bins.clear()
+        self.travel_route_cache.clear()
+        self.object_travel_routers.clear()
+        self.infill_first_enabled = False
+        feature = GCodeFeature()
+        simulator = GCodeSimulator()
+        envelopes = {}
+        travel_records = []
+        pending_travel_records = []
+        after_object_stop = False
+        stopped_object_name = None
+        first_print_layer = None
+        first_print_layer_by_object = {}
+        last_print_layer_by_object = {}
+        last_print_layer = None
+        last_extrusion_line = None
+        object_graphs = {}
+        ring = None
+        ring_layer = None
+        ring_object = None
+
+        def finish_ring():
+            nonlocal ring, ring_layer, ring_object
+            if ring is not None and len(ring) >= 8:
+                start_x, start_y = ring[0], ring[1]
+                end_x, end_y = ring[-2], ring[-1]
+                if math.hypot(end_x - start_x, end_y - start_y) <= 0.25:
+                    ring[-2:] = array("d", (start_x, start_y))
+                    layer_envelopes = envelopes.setdefault(ring_layer, {})
+                    layer_envelopes.setdefault(ring_object, []).append(ring)
+            ring = None
+            ring_layer = None
+            ring_object = None
+
+        for line_number, line in enumerate(gcode_stream, start=1):
+            self.detect_infill_first_setting(line)
+            self.detect_print_sequence_setting(line)
+            previous_state = simulator.get_state()
+            simulator.parse_gcode_line(line)
+            feature.parse_gcode_line(line)
+            object_name = feature.current_object.name if feature.current_object is not None else None
+            stripped_line = line.strip()
+            starts_object = stripped_line.startswith("; printing object ") or stripped_line.startswith("; start printing object, ")
+            if starts_object:
+                if after_object_stop:
+                    if object_name == stopped_object_name:
+                        travel_records.extend(pending_travel_records)
+                    pending_travel_records.clear()
+                    after_object_stop = False
+                stopped_object_name = object_name
+            command = line.partition(";")[0].strip().split(maxsplit=1)
+            is_motion = bool(command and command[0] in ("G0", "G1", "G2", "G3"))
+
+            if is_motion and simulator.is_extruding and simulator.is_moving:
+                if first_print_layer is None:
+                    first_print_layer = feature.layer
+                last_print_layer = feature.layer
+                if object_name is not None:
+                    first_print_layer_by_object.setdefault(object_name, feature.layer)
+                    last_print_layer_by_object[object_name] = feature.layer
+                last_extrusion_line = line_number
+
+            if (
+                is_motion
+                and simulator.moved_in_xy
+                and not simulator.is_extruding
+                and (not simulator.is_retracting or feature.wiping)
+            ):
+                start = (round(previous_state.x, 2), round(previous_state.y, 2))
+                end = (round(simulator.x, 2), round(simulator.y, 2))
+                if start != end and "; BRICK:" not in line:
+                    record = (line_number, feature.layer, object_name, start, end)
+                    if after_object_stop:
+                        pending_travel_records.append(record)
+                    else:
+                        travel_records.append(record)
+
+            if stripped_line.startswith("; stop printing object "):
+                stopped_object_name = object_name
+                after_object_stop = True
+
+            if ring is not None and (
+                not feature.external_perimeter
+                or feature.layer != ring_layer
+                or object_name != ring_object
+            ):
+                finish_ring()
+
+            if (
+                feature.external_perimeter
+                and is_motion
+                and simulator.is_extruding
+                and simulator.is_moving
+            ):
+                if ring is None:
+                    ring = array("d", (previous_state.x, previous_state.y))
+                    ring_layer = feature.layer
+                    ring_object = object_name
+                ring.extend((simulator.x, simulator.y))
+
+        finish_ring()
+        self.last_layer_index = feature.layer if last_print_layer is None else last_print_layer
+        if self.top_layers_to_ignore:
+            self.last_layer_to_process = self.last_layer_index - self.top_layers_to_ignore
+            self.last_layer_to_process_by_object = {
+                object_name: layer - self.top_layers_to_ignore
+                for object_name, layer in last_print_layer_by_object.items()
+            }
+        if first_print_layer is not None and last_extrusion_line is not None:
+            startup_layer_count = 3
+            for line_number, layer, object_name, start, end in travel_records:
+                object_first_layer = first_print_layer_by_object.get(object_name, first_print_layer)
+                if layer < object_first_layer + startup_layer_count or line_number > last_extrusion_line:
+                    continue
+                distance = math.hypot(end[0] - start[0], end[1] - start[1])
+                if object_name is None:
+                    self.travel_graph.setdefault(start, {})[end] = distance
+                    self.travel_graph.setdefault(end, {})[start] = distance
+                else:
+                    graph = object_graphs.setdefault(object_name, {})
+                    graph.setdefault(start, {})[end] = distance
+                    graph.setdefault(end, {})[start] = distance
+
+        self._index_travel_graph()
+        for object_name, graph in object_graphs.items():
+            router = BrickLayersProcessor()
+            router.travel_graph = graph
+            router.travel_graph_bin_size = self.travel_graph_bin_size
+            router._index_travel_graph()
+            self.object_travel_routers[object_name] = router
+        for layer_envelopes in envelopes.values():
+            for object_name, polygons in layer_envelopes.items():
+                layer_envelopes[object_name] = BrickLayersProcessor.prepare_surface_envelope(polygons)
+        return envelopes
+
+    def _index_travel_graph(self):
+        self.travel_edges.clear()
+        self.travel_edge_bins.clear()
+        snap_tolerance = 0.08
+        snap_tolerance_squared = snap_tolerance * snap_tolerance
+        nearby_points = {}
+        for point in self.travel_graph:
+            cell_x = math.floor(point[0] / snap_tolerance)
+            cell_y = math.floor(point[1] / snap_tolerance)
+            for dx in (-1, 0, 1):
+                for dy in (-1, 0, 1):
+                    for other in nearby_points.get((cell_x + dx, cell_y + dy), ()):
+                        distance_squared = (point[0] - other[0]) ** 2 + (point[1] - other[1]) ** 2
+                        if 1e-8 < distance_squared <= snap_tolerance_squared:
+                            distance = math.sqrt(distance_squared)
+                            self.travel_graph[point][other] = distance
+                            self.travel_graph[other][point] = distance
+            nearby_points.setdefault((cell_x, cell_y), []).append(point)
+
+        components = {}
+        component_id = 0
+        for point in self.travel_graph:
+            if point in components:
+                continue
+            components[point] = component_id
+            pending = [point]
+            while pending:
+                current = pending.pop()
+                for neighbor in self.travel_graph[current]:
+                    if neighbor not in components:
+                        components[neighbor] = component_id
+                        pending.append(neighbor)
+            component_id += 1
+        self.travel_graph_components = components
+
+        bins = {}
+        for point in self.travel_graph:
+            cell = (
+                math.floor(point[0] / self.travel_graph_bin_size),
+                math.floor(point[1] / self.travel_graph_bin_size),
+            )
+            bins.setdefault(cell, []).append(point)
+        self.travel_graph_bins = bins
+
+        edge_bins = {}
+        for point, neighbors in self.travel_graph.items():
+            for neighbor in neighbors:
+                if point >= neighbor:
+                    continue
+                edge_id = len(self.travel_edges)
+                self.travel_edges.append((point, neighbor))
+                x1, y1 = point
+                x2, y2 = neighbor
+                length = math.hypot(x2 - x1, y2 - y1)
+                sample_count = max(1, math.ceil(length / self.travel_graph_bin_size))
+                seen_cells = set()
+                for sample in range(sample_count + 1):
+                    fraction = sample / sample_count
+                    cell = (
+                        math.floor((x1 + (x2 - x1) * fraction) / self.travel_graph_bin_size),
+                        math.floor((y1 + (y2 - y1) * fraction) / self.travel_graph_bin_size),
+                    )
+                    if cell not in seen_cells:
+                        edge_bins.setdefault(cell, []).append(edge_id)
+                        seen_cells.add(cell)
+        self.travel_edge_bins = edge_bins
+        self.travel_route_cache.clear()
+
+    def _nearest_travel_node(self, x: float, y: float):
+        bin_x = math.floor(x / self.travel_graph_bin_size)
+        bin_y = math.floor(y / self.travel_graph_bin_size)
+        nearest = None
+        nearest_distance_squared = 0.15 * 0.15
+        for dx in (-1, 0, 1):
+            for dy in (-1, 0, 1):
+                for point in self.travel_graph_bins.get((bin_x + dx, bin_y + dy), ()):
+                    distance_squared = (point[0] - x) ** 2 + (point[1] - y) ** 2
+                    if distance_squared < nearest_distance_squared:
+                        nearest = point
+                        nearest_distance_squared = distance_squared
+        return nearest
+
+    def _nearest_travel_edge(self, x: float, y: float):
+        bin_x = math.floor(x / self.travel_graph_bin_size)
+        bin_y = math.floor(y / self.travel_graph_bin_size)
+        candidate_edges = set()
+        for dx in range(-4, 5):
+            for dy in range(-4, 5):
+                candidate_edges.update(self.travel_edge_bins.get((bin_x + dx, bin_y + dy), ()))
+
+        nearest = None
+        nearest_distance_squared = 1.5 * 1.5
+        for edge_id in candidate_edges:
+            start, end = self.travel_edges[edge_id]
+            dx = end[0] - start[0]
+            dy = end[1] - start[1]
+            length_squared = dx * dx + dy * dy
+            fraction = 0.0 if length_squared == 0 else max(
+                0.0,
+                min(1.0, ((x - start[0]) * dx + (y - start[1]) * dy) / length_squared),
+            )
+            projection = (start[0] + fraction * dx, start[1] + fraction * dy)
+            distance_squared = (projection[0] - x) ** 2 + (projection[1] - y) ** 2
+            if distance_squared < nearest_distance_squared:
+                nearest = (start, end, projection, fraction, distance_squared)
+                nearest_distance_squared = distance_squared
+        return nearest
+
+    def _find_graph_path(self, start_access, target_access):
+        """Find the lowest-cost path between endpoint access candidates in one A* search."""
+        import heapq
+
+        target_nodes = {node for node, _, _ in target_access}
+        if not start_access or not target_nodes:
+            return None
+
+        frontier = []
+        came_from = {}
+        cost_so_far = {}
+        start_connectors = {}
+        target_connectors = {}
+
+        for node, connector, access_cost in start_access:
+            if access_cost >= cost_so_far.get(node, float("inf")):
+                continue
+            cost_so_far[node] = access_cost
+            came_from[node] = None
+            start_connectors[node] = connector
+            heuristic = min(math.hypot(target[0] - node[0], target[1] - node[1]) for target in target_nodes)
+            heapq.heappush(frontier, (access_cost + heuristic, access_cost, node))
+
+        for node, connector, access_cost in target_access:
+            if access_cost < target_connectors.get(node, (None, float("inf")))[1]:
+                target_connectors[node] = (connector, access_cost)
+
+        best_cost = float("inf")
+        best_route = None
+
+        while frontier:
+            estimated_cost, current_cost, current = heapq.heappop(frontier)
+            if current_cost != cost_so_far[current]:
+                continue
+            if estimated_cost >= best_cost:
+                break
+
+            if current in target_connectors:
+                target_connector, target_cost = target_connectors[current]
+                total_cost = current_cost + target_cost
+                if total_cost < best_cost:
+                    graph_path = []
+                    path_node = current
+                    while path_node is not None:
+                        graph_path.append(path_node)
+                        path_node = came_from[path_node]
+                    graph_path.reverse()
+
+                    start_node = graph_path[0]
+                    route = list(start_connectors[start_node])
+                    route.extend(graph_path[1:])
+                    route.extend(reversed(target_connector[:-1]))
+                    best_route = route
+                    best_cost = total_cost
+
+            for neighbor, edge_cost in self.travel_graph[current].items():
+                new_cost = current_cost + edge_cost
+                if new_cost < cost_so_far.get(neighbor, float("inf")):
+                    cost_so_far[neighbor] = new_cost
+                    came_from[neighbor] = current
+                    heuristic = min(
+                        math.hypot(target[0] - neighbor[0], target[1] - neighbor[1])
+                        for target in target_nodes
+                    )
+                    heapq.heappush(frontier, (new_cost + heuristic, new_cost, neighbor))
+
+        return best_route
+
+    def _travel_access_candidates(self, x: float, y: float):
+        nearest_node = self._nearest_travel_node(x, y)
+        if nearest_node is not None:
+            return [(nearest_node, [(x, y), nearest_node], math.hypot(nearest_node[0] - x, nearest_node[1] - y))]
+
+        nearest_edge = self._nearest_travel_edge(x, y)
+        if nearest_edge is None:
+            return []
+
+        start, end, projection, fraction, distance_squared = nearest_edge
+        connector_distance = math.sqrt(distance_squared)
+        edge_length = math.hypot(end[0] - start[0], end[1] - start[1])
+        return [
+            (
+                start,
+                [(x, y), projection, start],
+                connector_distance + fraction * edge_length,
+            ),
+            (
+                end,
+                [(x, y), projection, end],
+                connector_distance + (1.0 - fraction) * edge_length,
+            ),
+        ]
+
+    def find_travel_route(self, start_state, target_state, object_name=None):
+        """Find a short route through Orca's layer-agnostic XY travel network."""
+        if object_name is not None:
+            router = self.object_travel_routers.get(object_name)
+            return router.find_travel_route(start_state, target_state) if router is not None else None
+        if not self.travel_graph:
+            return None
+
+        start_xy = (round(start_state.x, 2), round(start_state.y, 2))
+        target_xy = (round(target_state.x, 2), round(target_state.y, 2))
+        cache_key = (start_xy, target_xy)
+        if cache_key in self.travel_route_cache:
+            return self.travel_route_cache[cache_key]
+        reverse_key = (target_xy, start_xy)
+        if reverse_key in self.travel_route_cache:
+            reverse_route = self.travel_route_cache[reverse_key]
+            route = list(reversed(reverse_route)) if reverse_route is not None else None
+            self.travel_route_cache[cache_key] = route
+            return route
+
+        start_access = self._travel_access_candidates(*start_xy)
+        target_access = self._travel_access_candidates(*target_xy)
+        start_components = {self.travel_graph_components[node] for node, _, _ in start_access}
+        target_components = {self.travel_graph_components[node] for node, _, _ in target_access}
+        if not start_components.intersection(target_components):
+            self.travel_route_cache[cache_key] = None
+            self.travel_route_cache[reverse_key] = None
+            return None
+
+        best_route = self._find_graph_path(start_access, target_access)
+
+        if best_route is None:
+            self.travel_route_cache[cache_key] = None
+            self.travel_route_cache[reverse_key] = None
+            return None
+
+        simplified = [best_route[0]]
+        for index in range(1, len(best_route) - 1):
+            point = best_route[index]
+            previous = simplified[-1]
+            following = best_route[index + 1]
+            first_vector = (point[0] - previous[0], point[1] - previous[1])
+            second_vector = (following[0] - point[0], following[1] - point[1])
+            cross = first_vector[0] * second_vector[1] - first_vector[1] * second_vector[0]
+            dot = first_vector[0] * second_vector[0] + first_vector[1] * second_vector[1]
+            if abs(cross) > 0.0001 or dot < 0:
+                simplified.append(point)
+        if len(best_route) > 1:
+            simplified.append(best_route[-1])
+
+        if len(self.travel_route_cache) >= 20000:
+            self.travel_route_cache.clear()
+        self.travel_route_cache[cache_key] = simplified
+        self.travel_route_cache[reverse_key] = list(reversed(simplified))
+        return simplified
+
+    def _cached_travel_moves(self, start_state, target_state, simulator, object_name=None):
+        """Emit an XY reposition through Orca waypoints when a route is available."""
+        from_gcode = GCodeLine.from_gcode
+        route = self.find_travel_route(start_state, target_state, object_name)
+        if route:
+            moves = self._travel_waypoint_moves(route[1:], simulator)
+        else:
+            moves = [
+                from_gcode(
+                    f"G1 X{target_state.x} Y{target_state.y} F{int(simulator.travel_speed)} ; BRICK: Calculated to next coordinate\n"
+                )
+            ]
+
+        if moves:
+            self.last_travelled_gcode_line = moves[-1]
+            self.last_internalperimeter_xy_line = moves[-1]
+        return moves
+
+    @staticmethod
+    def _travel_waypoint_moves(waypoints, simulator):
+        from_gcode = GCodeLine.from_gcode
+        travel_speed = int(simulator.travel_speed)
+        return [
+            from_gcode(
+                f"G1 X{x:.2f} Y{y:.2f} F{travel_speed} ; BRICK: Orca Travel Waypoint\n"
+            )
+            for x, y in waypoints
+        ]
+
+    @staticmethod
+    def prepare_surface_envelope(polygons):
+        """Index outline edges by Y band for fast containment and clearance checks."""
+        band_height = 2.0
+        edges = []
+        y_bands = {}
+        min_x = min_y = float("inf")
+        max_x = max_y = float("-inf")
+
+        for polygon in polygons:
+            point_count = len(polygon) // 2
+            for index in range(point_count - 1):
+                x1, y1 = polygon[index * 2], polygon[index * 2 + 1]
+                x2, y2 = polygon[(index + 1) * 2], polygon[(index + 1) * 2 + 1]
+                edge_id = len(edges)
+                dx = x2 - x1
+                dy = y2 - y1
+                edges.append((
+                    x1, y1, x2, y2,
+                    min(x1, x2), min(y1, y2), max(x1, x2), max(y1, y2),
+                    dx, dy, dx * dx + dy * dy,
+                ))
+                min_x = min(min_x, x1, x2)
+                max_x = max(max_x, x1, x2)
+                min_y = min(min_y, y1, y2)
+                max_y = max(max_y, y1, y2)
+
+                first_band = math.floor(min(y1, y2) / band_height)
+                last_band = math.floor(max(y1, y2) / band_height)
+                for band in range(first_band, last_band + 1):
+                    y_bands.setdefault(band, []).append(edge_id)
+
+        return {
+            "edges": edges,
+            "y_bands": y_bands,
+            "band_height": band_height,
+            "bounds": (min_x, min_y, max_x, max_y),
+        }
+
+    @staticmethod
+    def point_inside_surface_envelope(x: float, y: float, envelope, clearance: float) -> bool:
+        """Check material-side containment and bead clearance using nearby outline edges."""
+        edges = envelope["edges"]
+        if not edges:
+            return False
+
+        min_x, min_y, max_x, max_y = envelope["bounds"]
+        if x < min_x or x > max_x or y < min_y or y > max_y:
+            return False
+
+        band_height = envelope["band_height"]
+        y_bands = envelope["y_bands"]
+        inside = False
+        point_band = math.floor(y / band_height)
+        clearance_squared = clearance * clearance
+        first_band = math.floor((y - clearance) / band_height)
+        last_band = math.floor((y + clearance) / band_height)
+        for band in range(first_band, last_band + 1):
+            for edge_id in y_bands.get(band, ()):
+                (
+                    x1, y1, x2, y2, edge_min_x, edge_min_y, edge_max_x, edge_max_y,
+                    dx, dy, segment_length_squared,
+                ) = edges[edge_id]
+                if band == point_band and (y1 > y) != (y2 > y):
+                    crossing_x = x1 + (y - y1) * dx / dy
+                    if x < crossing_x:
+                        inside = not inside
+
+                if (
+                    edge_max_x < x - clearance
+                    or edge_min_x > x + clearance
+                    or edge_max_y < y - clearance
+                    or edge_min_y > y + clearance
+                ):
+                    continue
+
+                if segment_length_squared:
+                    projection = max(0.0, min(1.0, ((x - x1) * dx + (y - y1) * dy) / segment_length_squared))
+                    nearest_x = x1 + projection * dx
+                    nearest_y = y1 + projection * dy
+                else:
+                    nearest_x, nearest_y = x1, y1
+
+                if (x - nearest_x) ** 2 + (y - nearest_y) ** 2 < clearance_squared:
+                    return False
+
+        return inside
+
+    def loop_fits_next_layer(self, loop) -> bool:
+        """Only raise a loop when it fits inside the next layer's outline."""
+        if self.surface_envelopes is None or not loop or loop[0].layer is None:
+            return True
+
+        layer_envelopes = self.surface_envelopes.get(loop[0].layer + 1)
+        if not layer_envelopes:
+            return False
+
+        object_name = loop[0].object.name if loop[0].object is not None else None
+        polygons = layer_envelopes.get(object_name)
+        if not polygons:
+            return False
+
+        for line in loop:
+            if (
+                line.previous is None
+                or line.current is None
+                or not line.current.is_extruding
+                or not line.current.is_moving
+            ):
+                continue
+
+            start = line.previous
+            end = line.current
+            length = math.hypot(end.x - start.x, end.y - start.y)
+            width = end.width if end.width > 0 else start.width
+            clearance = max(width / 2.0, 0.2)
+            sample_spacing = max(min(width / 2.0, 0.25), 0.1)
+            sample_count = max(1, math.ceil(length / sample_spacing))
+
+            for sample in range(sample_count + 1):
+                fraction = sample / sample_count
+                x = start.x + (end.x - start.x) * fraction
+                y = start.y + (end.y - start.y) * fraction
+                if not self.point_inside_surface_envelope(x, y, polygons, clearance):
+                    return False
+
+        return True
+
+    @staticmethod
+    def loop_has_z_contouring(loop, nominal_z: Optional[float] = None) -> bool:
+        """Return whether a loop has non-planar extrusion or a Z offset from its layer."""
+        for line in loop:
+            if (
+                line.previous is not None
+                and line.current is not None
+                and line.current.is_extruding
+                and line.current.is_moving
+                and (
+                    abs(line.current.z - line.previous.z) > 0.001
+                    or (
+                        nominal_z is not None
+                        and abs(line.current.z - nominal_z) > 0.001
+                    )
+                )
+            ):
+                return True
+        return False
 
     # Processing Progress:
     # Which is delegated to an external function
@@ -1037,16 +1651,29 @@ class BrickLayersProcessor:
                 output.append(txt)
         return output
 
-    def travel_to(self, target_state, simulator, feature, loop = None, start_state = None, z = None):
+    def travel_to(self, target_state, simulator, feature, loop = None, start_state = None, z = None, object_name=None):
         from_gcode = GCodeLine.from_gcode # faster lookup
         gcodes = []
 
         travel_threshold = self.travel_threshold
+        travel_speed = int(simulator.travel_speed)
+        current_object = getattr(feature, "current_object", None)
+        if object_name is None and current_object is not None:
+            object_name = current_object.name
+        source_object = loop[-1].object.name if loop and loop[-1].object is not None else None
+        if source_object is not None and object_name is not None and source_object != object_name:
+            if self.print_sequence == "by layer":
+                return self._travel_between_objects(
+                    target_state, simulator, feature, loop, z
+                )
+            return []
 
         if loop is not None:
             start_pos = loop[-1].current
         elif start_state is not None:
             start_pos = start_state
+        else:
+            start_pos = target_state
 
         move_z = ""
         zhop = self.travel_zhop
@@ -1054,17 +1681,29 @@ class BrickLayersProcessor:
         if z is not None:
             move_z = f" Z{z:.2f}"
             hopping_z = f" Z{(z + zhop):.2f}"
-
         if Point.distance_between_points(start_pos, target_state) < travel_threshold :
+            travel_route = self.find_travel_route(start_pos, target_state, object_name)
             # Simple Travel - no wipe nor retraction (very close travel)
-            move = from_gcode(f"G1 X{target_state.x} Y{target_state.y}{move_z} F{int(simulator.travel_speed)} ; BRICK: Travel (no-retraction)\n") # Simple Move
-            gcodes.append(move)
-            self.last_travelled_gcode_line = move # last move tracking
-            self.last_internalperimeter_xy_line = move
+            if travel_route:
+                for index, (x, y) in enumerate(travel_route[1:], start=1):
+                    final_move_z = move_z if index == len(travel_route) - 1 else ""
+                    move = from_gcode(f"G1 X{x:.2f} Y{y:.2f}{final_move_z} F{travel_speed} ; BRICK: Travel (no-retraction)\n")
+                    gcodes.append(move)
+                    self.last_travelled_gcode_line = move
+                    self.last_internalperimeter_xy_line = move
+                if len(travel_route) == 1 and z is not None:
+                    gcodes.append(from_gcode(f"G1 Z{z:.2f} F{travel_speed} ; BRICK: Travel (no-retraction)\n"))
+            else:
+                move = from_gcode(f"G1 X{target_state.x} Y{target_state.y}{move_z} F{travel_speed} ; BRICK: Travel (no-retraction)\n") # Simple Move
+                gcodes.append(move)
+                self.last_travelled_gcode_line = move # last move tracking
+                self.last_internalperimeter_xy_line = move
             gcodes.append(from_gcode(f"G1 F{int(target_state.f)} ; BRICK: Feed Rate (no wipe)\n")) # Simple Feed
             return gcodes
 
         # Retraction, Wipe, Travel, Unretraction
+        route_start = start_pos
+        wipe_points = []
         if simulator.retraction_length > 0 and simulator.retraction_speed > 0:
             # Retraction:
             if simulator.wipe_speed == 0:
@@ -1076,15 +1715,47 @@ class BrickLayersProcessor:
 
             # Wipe:
             if loop is not None and simulator.wipe_speed > 0 and self.retract_before_wipe < 1:
-                gcodes.extend(self.wipe(loop, simulator, feature))
+                wipe_lines = self.wipe(loop, simulator, feature)
+                gcodes.extend(wipe_lines)
+                for wipe_line in wipe_lines:
+                    x = GCodeLine.regex_x.findall(wipe_line.gcode)
+                    y = GCodeLine.regex_y.findall(wipe_line.gcode)
+                    if x and y:
+                        start_pos = Point(float(x[-1][1:]), float(y[-1][1:]))
+                        if "; BRICK: Wipe" in wipe_line.gcode:
+                            wipe_points.append((start_pos.x, start_pos.y))
+
+        travel_route = self.find_travel_route(route_start, target_state, object_name)
+        retrace_wipe = bool(travel_route and wipe_points)
+        if travel_route is None and Point.distance_between_points(route_start, start_pos) > 1e-6:
+            travel_route = self.find_travel_route(start_pos, target_state, object_name)
 
         # Travel:
-        move = from_gcode(f"G1 X{target_state.x} Y{target_state.y}{hopping_z} F{int(simulator.travel_speed)} ; BRICK: Target Position\n")
-        gcodes.append(move)
-        self.last_travelled_gcode_line = move # last move tracking
-        self.last_internalperimeter_xy_line = move
-        if z is not None:
-            gcodes.append(from_gcode(f"G1 Z{z:.2f} ; BRICK: Target Position\n"))
+        if travel_route:
+            if z is not None:
+                gcodes.append(from_gcode(f"G1 Z{z + zhop:.2f} F{travel_speed} ; BRICK: Travel Z-Hop\n"))
+            if retrace_wipe:
+                # Return to the cached route's original endpoint after wiping shifted away from it.
+                return_points = [*reversed(wipe_points[:-1]), (route_start.x, route_start.y)]
+                for x, y in return_points:
+                    move = from_gcode(f"G1 X{x:.2f} Y{y:.2f} F{travel_speed} ; BRICK: Return from wipe\n")
+                    gcodes.append(move)
+                    self.last_travelled_gcode_line = move
+                    self.last_internalperimeter_xy_line = move
+            for x, y in travel_route[1:]:
+                move = from_gcode(f"G1 X{x:.2f} Y{y:.2f} F{travel_speed} ; BRICK: Orca Travel Waypoint\n")
+                gcodes.append(move)
+                self.last_travelled_gcode_line = move
+                self.last_internalperimeter_xy_line = move
+            if z is not None:
+                gcodes.append(from_gcode(f"G1 Z{z:.2f} F{travel_speed} ; BRICK: Target Position\n"))
+        else:
+            move = from_gcode(f"G1 X{target_state.x} Y{target_state.y}{hopping_z} F{travel_speed} ; BRICK: Target Position\n")
+            gcodes.append(move)
+            self.last_travelled_gcode_line = move # last move tracking
+            self.last_internalperimeter_xy_line = move
+            if z is not None:
+                gcodes.append(from_gcode(f"G1 Z{z:.2f} ; BRICK: Target Position\n"))
         
         # Unretraction:
         if self.retracted > 0 and simulator.retraction_speed > 0:
@@ -1094,7 +1765,42 @@ class BrickLayersProcessor:
         return gcodes
 
 
-    def wipe(self, loop, simulator, feature):
+    def _travel_between_objects(self, target_state, simulator, feature, loop, z):
+        from_gcode = GCodeLine.from_gcode
+        gcodes = self.wipe(loop, simulator, feature, wipe_distance=3.0, retract_amount=0.0)
+        source_z = loop[-1].current.z
+        target_z = target_state.z if z is None else z
+        hopping_z = source_z + self.travel_zhop
+        travel_speed = int(simulator.travel_speed)
+
+        gcodes.append(from_gcode(f"G1 Z{hopping_z:.2f} F{travel_speed} ; BRICK: Object transition Z-Hop\n"))
+        retraction = max(
+            0.0,
+            simulator.retraction_length - abs(simulator.retracted) - self.retracted,
+        )
+        if retraction > 0 and simulator.retraction_speed > 0:
+            gcodes.append(from_gcode(
+                f"G1 E-{retraction:.2f} F{int(simulator.retraction_speed)} ; BRICK: Object transition retraction\n"
+            ))
+            self.retracted += retraction
+
+        move = from_gcode(
+            f"G1 X{target_state.x:.2f} Y{target_state.y:.2f} F{travel_speed} ; BRICK: Object transition travel\n"
+        )
+        gcodes.append(move)
+        self.last_travelled_gcode_line = move
+        self.last_internalperimeter_xy_line = move
+        if target_z != hopping_z:
+            gcodes.append(from_gcode(f"G1 Z{target_z:.2f} F{travel_speed} ; BRICK: Object transition Z-Down\n"))
+        if self.retracted > 0 and simulator.retraction_speed > 0:
+            gcodes.append(from_gcode(
+                f"G1 E{self.retracted:.2f} F{int(simulator.retraction_speed)} ; BRICK: Object transition unretract\n"
+            ))
+            self.retracted = 0
+        return gcodes
+
+
+    def wipe(self, loop, simulator, feature, wipe_distance=None, retract_amount=None):
         """
         Process a loop to generate a wiping path (repeating part of the already-printed loop while retracting).
 
@@ -1105,10 +1811,13 @@ class BrickLayersProcessor:
         """
         from_gcode = GCodeLine.from_gcode
 
-        wipe_distance = self.wipe_distance
+        wipe_distance = self.wipe_distance if wipe_distance is None else wipe_distance
 
         # Total retraction for Wiping:
-        total_extrusion_to_retract = simulator.retraction_length * (1 - self.retract_before_wipe)
+        total_extrusion_to_retract = (
+            simulator.retraction_length * (1 - self.retract_before_wipe)
+            if retract_amount is None else retract_amount
+        )
         #print(f"---self.retract_before_wipe:{self.retract_before_wipe} total_extrusion_to_retract:{total_extrusion_to_retract} wipe_distance:{wipe_distance}\n")
 
         # Calculate how much extrusion to retract per mm traveled
@@ -1150,11 +1859,7 @@ class BrickLayersProcessor:
 
                 if traveled + segment_length >= wipe_distance:
                     needed_distance = wipe_distance - traveled
-                    target_point = (
-                        Point.point_along_line_forward(from_pos, to_pos, needed_distance)
-                        if wipe_mode == 'forward'
-                        else Point.point_along_line_backward(from_pos, to_pos, needed_distance)
-                    )
+                    target_point = Point.point_along_line_forward(from_pos, to_pos, needed_distance)
 
                     moving_points.append(target_point)
                     moving_distances.append(needed_distance)
@@ -1178,7 +1883,8 @@ class BrickLayersProcessor:
         gcodes.append(from_gcode(f"G1 F{int(simulator.wipe_speed)}\n"))
         move = None
         for point, extrusion in zip(moving_points, moving_extrusions):
-            move = from_gcode(f"G1 X{point.x:.3f} Y{point.y:.3f} E-{extrusion:.5f} ; BRICK: Wipe \n")
+            extrusion_command = f" E-{extrusion:.5f}" if extrusion else ""
+            move = from_gcode(f"G1 X{point.x:.3f} Y{point.y:.3f}{extrusion_command} ; BRICK: Wipe \n")
             gcodes.append(move)
         if move is not None:
             self.last_travelled_gcode_line = move # last move tracking
@@ -1248,11 +1954,7 @@ class BrickLayersProcessor:
 
                 if traveled + segment_length >= wipe_distance:
                     needed_distance = wipe_distance - traveled
-                    target_point = (
-                        Point.point_along_line_forward(from_pos, to_pos, needed_distance)
-                        if wipe_mode == 'forward'
-                        else Point.point_along_line_backward(from_pos, to_pos, needed_distance)
-                    )
+                    target_point = Point.point_along_line_forward(from_pos, to_pos, needed_distance)
 
                     moving_points.append(target_point)
                     moving_distances.append(needed_distance)
@@ -1383,122 +2085,46 @@ class BrickLayersProcessor:
 
     @staticmethod
     def calculate_loop_depth(group_perimeter):
-        """Determines the hierarchical structure of perimeter loops in a layer.
-
-        Identifies:
-        - **Concentric Loops:** Nested perimeters forming concentric walls.
-        - **Orphaned Loops:** Disconnected perimeters without containment.
-        - **Hole Perimeters:** Inner perimeters defining voids.
-
-        Builds containment trees in both direct and reverse loop order, merging results 
-        to establish the offset order. Returns a `moving_order` list indicating which 
-        perimeters should shift in the Brick Layers transformation.
-
-        Args:
-            group_perimeter (list): Perimeter loops.
-
-        Returns:
-            list[bool]: Boolean list marking loops for movement.
-        """
-        # Boolean list initialized with False for all loops
+        """Classify loops by nesting depth, alternating raised and nominal walls."""
         moving_order = [False] * len(group_perimeter)
-
         nodes = []
-
-        for loop_index, ploop in enumerate(group_perimeter):
+        bounds = []
+        areas = []
+        objects = []
+        for loop_index, loop in enumerate(group_perimeter):
             bb = GCodeStateBBox()
-            for pline in ploop:
-                if pline.current.is_extruding: # Only compute movements that are extruding, ignore wipes or travels
-                    bb.compute(pline.current)  # compute the bounding box that surrounds the current loop
-            # print(node)
-            # print(bb)
-            nodes.append(LoopNode(loop_index, bb, ploop))
+            for line in loop:
+                if line.current.is_extruding:
+                    bb.compute(line.current)
+            nodes.append(LoopNode(loop_index, bb, loop))
+            bounds.append((bb.min_x, bb.min_y, bb.max_x, bb.max_y))
+            areas.append((bb.max_x - bb.min_x) * (bb.max_y - bb.min_y))
+            objects.append(loop[0].object if loop else None)
 
-        # Clone the Nodes, with their computed Bounding Boxes, for detection in reverse:
-        nodes_reverse = [LoopNode(n.order, n.boundingbox, n.looplines) for n in nodes]
-        nodes_reverse.reverse()
-
-        # Run the tree-building function in both directions
-        parents_direct  = BrickLayersProcessor.build_loop_tree(nodes)
-        parents_reverse = BrickLayersProcessor.build_loop_tree(nodes_reverse, True)
-
-        #print(brick_dump("parents_direct",  parents_direct))
-        #print(brick_dump("parents_reverse", parents_reverse))
-
-        parents_merged = []
-
-        # Process parents_direct, merging both steps 2 & 3
-        for parent in parents_direct:
-            if parent.kids:  # If has kids: it's a normal loop with nested loops
-                parents_merged.append(parent)
+        roots = []
+        for child_index, child in enumerate(nodes):
+            child_bounds = bounds[child_index]
+            parent_index = min(
+                (
+                    index
+                    for index, parent in enumerate(nodes)
+                    if index != child_index
+                    and objects[index] is objects[child_index]
+                    and parent.boundingbox.contains(child.boundingbox)
+                    and (bounds[index] != child_bounds or index > child_index)
+                ),
+                key=lambda index: (areas[index], index),
+                default=None,
+            )
+            if parent_index is None:
+                roots.append(child)
             else:
-                # Find the matching reverse parent
-                match = next((rev_parent for rev_parent in parents_reverse if rev_parent.order == parent.order), None)
-                
-                if match:
-                    if match.kids:  # Reverse has kids? It's a loop with nested loops around a hole
-                        parents_merged.append(match)
-                    else:  # Fully isolated loop:
-                        parents_merged.append(parent)
+                nodes[parent_index].kids.append(child)
 
-        LoopNode.concentric = 0 # Resetting the contentric counter of loops that are tightly nested
-        for parent in parents_merged:
-            LoopNode.concentric+=1
-            parent.propagate(moving_order, 0)
-
-        #print(brick_dump("parents_merged", parents_merged, {"gcode"}))
-
-        # Clear the Node Trees
-        del parents_direct
-        del parents_reverse
-        del parents_merged
-
+        LoopNode.concentric = 0
+        for root in roots:
+            root.propagate(moving_order)
         return moving_order
-
-
-    @staticmethod
-    def build_loop_tree(nodes, hole=False):
-        """Builds the parent-child tree structure based on bounding box containment."""
-        
-        parents = []  # List to store the highest-level parents
-
-        previous_node = None
-
-        for node_index, node in enumerate(nodes):
-            if node_index == 0:
-                # First node, initialize it as the first parent
-                previous_node = node
-            else:
-                # Step 1: Check if the current node contains the previous node
-                if node.boundingbox.contains(previous_node.boundingbox):
-                    node.kids.append(previous_node)
-                    if hole:
-                        node.around_hole = True
-                        previous_node.around_hole = True
-
-                    # Step 2: Also check existing parents for further nesting
-                    parents_to_remove = []
-                    for parent in parents:
-                        if node.boundingbox.contains(parent.boundingbox):
-                            node.kids.append(parent)
-                            parents_to_remove.append(parent)  # Mark for removal
-
-                    # Remove assigned parents
-                    for parent in parents_to_remove:
-                        parents.remove(parent)
-
-                else:
-                    # If it does not contain the previous one, previous node is a parent
-                    parents.append(previous_node)
-
-            # Move to next node
-            previous_node = node
-
-        # The last remaining node must be a top-level parent
-        parents.append(previous_node)
-
-        return parents  # Returning this for debugging or later use
-
 
 
     def generate_deffered_perimeters(self, myline, deffered, extrusion_multiplier, extrusion_multiplier_preview, feature, simulator, buffer):
@@ -1522,15 +2148,16 @@ class BrickLayersProcessor:
             previous_concentric_group = 0
             should_create_moveup = False
 
-            deffered[:] = [item for item in deffered if item] # Strip Empty (!!! why)
+            deffered[:] = [[loop for loop in perimeter if loop] for perimeter in deffered]
+            deffered[:] = [perimeter for perimeter in deffered if perimeter]
+            if not deffered:
+                return
 
             # Iterate through the deffered_perimeters and add lines to the buffer_lines;
             for perimeter_index, deffered_perimeter in enumerate(deffered):
                 is_first_perimeter = (perimeter_index == 0)
                 is_last_perimeter = (perimeter_index == len(deffered) - 1)
                 new_perimeter = True
-                # This fixed some very weird fenomenom of empty deffered perimeters that I don't understand yet what caused (on 3D Benchy, height 25mm, classic generator)
-                deffered_perimeter[:] = [item for item in deffered_perimeter if item] # Strips Empty lists (TODO: investigate what generates empty lists it some layers)
 
                 for loop_index, deffered_loop in enumerate(deffered_perimeter):
                     is_first_loop = (loop_index == 0)
@@ -1548,8 +2175,20 @@ class BrickLayersProcessor:
                         if is_first_perimeter and is_first_loop and is_first_line:
                             xy_line_to_adjust = self.last_noninternalperimeter_xy_line
                             if xy_line_to_adjust is not None and not xy_line_to_adjust.current.is_extruding:
-                                #xy_line_to_adjust.update_xy(deffered_line.previous.x, deffered_line.previous.y)
-                                xy_line_to_adjust.gcode = f"G1 X{deffered_line.previous.x} Y{deffered_line.previous.y} Z{higher_z_formated} F{int(simulator.travel_speed)} ; BRICK: Travel Fix Up\n"
+                                route = self.find_travel_route(
+                                    xy_line_to_adjust.previous,
+                                    deffered_line.previous,
+                                    deffered_line.object.name if deffered_line.object is not None else None,
+                                ) if xy_line_to_adjust.previous is not None else None
+                                if route and len(route) > 1:
+                                    first_x, first_y = route[1]
+                                    xy_line_to_adjust.gcode = (
+                                        f"G1 X{first_x:.2f} Y{first_y:.2f} Z{higher_z_formated} "
+                                        f"F{int(simulator.travel_speed)} ; BRICK: Travel Fix Up\n"
+                                    )
+                                    buffer.extend(self._travel_waypoint_moves(route[2:], simulator))
+                                else:
+                                    xy_line_to_adjust.gcode = f"G1 X{deffered_line.previous.x} Y{deffered_line.previous.y} Z{higher_z_formated} F{int(simulator.travel_speed)} ; BRICK: Travel Fix Up\n"
                                 self.last_noninternalperimeter_xy_line = None
                             else:
                                 should_create_moveup = True
@@ -1564,7 +2203,17 @@ class BrickLayersProcessor:
                             buffer.append(from_gcode(f"{feature.const_layer_height}{feature.height:.2f}\n")) # ex: ;HEIGHT:0.2
                             if should_create_moveup:
                                 #buffer.append(from_gcode(f"G1 Z{higher_z_formated} F{int(simulator.travel_speed)} ; BRICK: Z-Hop UP\n"))
-                                buffer.extend(self.travel_to(deffered_line.previous, simulator, feature, None, deffered_line.previous, higher_z))
+                                buffer.extend(
+                                    self.travel_to(
+                                        deffered_line.previous,
+                                        simulator,
+                                        feature,
+                                        None,
+                                        myline.previous,
+                                        higher_z,
+                                        object_name=deffered_line.object.name if deffered_line.object is not None else None,
+                                    )
+                                )
                             buffer.append(from_gcode(f"G1 Z{target_z_formated} F{int(simulator.travel_speed)} ; BRICK: Z-Hop Down\n"))
 
                             buffer.append(from_gcode(feature.internal_perimeter_type))
@@ -1579,18 +2228,18 @@ class BrickLayersProcessor:
                             if current_object is not None:
                                 buffer.append(from_gcode(f"{feature.const_printingobject_stop}{current_object.name}\n"))
                             if previous_loop is not None:
-                                buffer.extend(self.travel_to(deffered_line.previous, simulator, feature, previous_loop, None, target_z))
+                                buffer.extend(self.travel_to(deffered_line.previous, simulator, feature, previous_loop, None, target_z, deffered_line.object.name if deffered_line.object is not None else None))
                             else:
-                                buffer.extend(self.travel_to(deffered_line.previous, simulator, feature, None, deffered_line.previous, target_z))
+                                buffer.extend(self.travel_to(deffered_line.previous, simulator, feature, None, deffered_line.previous, target_z, deffered_line.object.name if deffered_line.object is not None else None))
                             buffer.append(from_gcode(f"{feature.const_printingobject_start}{deffered_line.object.name}\n"))
                             buffer.append(from_gcode(f"G1 F{int(deffered_line.previous.f)} ; BRICK: FeedRate\n"))
                             new_object = True
                             current_object = deffered_line.object
                         elif new_loop and is_first_line:
                             if previous_loop is not None:
-                                buffer.extend(self.travel_to(deffered_line.previous, simulator, feature, previous_loop, None, target_z))
+                                buffer.extend(self.travel_to(deffered_line.previous, simulator, feature, previous_loop, None, target_z, deffered_line.object.name if deffered_line.object is not None else None))
                             else:
-                                buffer.extend(self.travel_to(deffered_line.previous, simulator, feature, None, deffered_line.previous, target_z))  
+                                buffer.extend(self.travel_to(deffered_line.previous, simulator, feature, None, deffered_line.previous, target_z, deffered_line.object.name if deffered_line.object is not None else None))
                             buffer.append(from_gcode(f"G1 F{int(deffered_line.previous.f)} ; BRICK: FeedRate\n"))
 
 
@@ -1627,9 +2276,27 @@ class BrickLayersProcessor:
             
             # Insert a safe point to continue this line:
             # TODO: Should retract before? Create a custom retraction if the next line starts further away from the end of the last deffered perimeter
-            move = from_gcode(f"G1 X{myline.previous.x} Y{myline.previous.y} F{int(simulator.travel_speed)} ; BRICK: Calculated to next coordinate\n")
-            buffer.append(move)
-            self.last_internalperimeter_xy_line = move
+            if deffered_line.object is myline.object:
+                buffer.extend(
+                    self._cached_travel_moves(
+                        deffered_line.current,
+                        myline.previous,
+                        simulator,
+                        myline.object.name if myline.object is not None else None,
+                    )
+                )
+            elif self.print_sequence == "by layer":
+                buffer.extend(
+                    self.travel_to(
+                        myline.previous,
+                        simulator,
+                        feature,
+                        previous_loop,
+                        None,
+                        myline.previous.z,
+                        myline.object.name if myline.object is not None else None,
+                    )
+                )
             buffer.append(from_gcode(f"G1 F{int(deffered_line.previous.f)} ; BRICK: Feed Rate\n")) # Simple Feed
 
             # TODO: Eliminate double-travels, passing the "buffer_lines" through optimization... EDIT: maybe it is not really necessary...
@@ -1641,6 +2308,16 @@ class BrickLayersProcessor:
         THIS IS THE MAIN FUNCTION OF THE SCRIPT
         """
         from_gcode = GCodeLine.from_gcode #cache the lookup
+
+        if self.infill_first_enabled:
+            if self.yield_objects:
+                yield from (from_gcode(line) for line in gcode_stream)
+            else:
+                yield from gcode_stream
+            return
+
+        if self.top_layers_to_ignore and self.last_layer_index is None:
+            raise RuntimeError("collect_surface_envelopes must run before processing top-layer exclusions")
 
         extrusion_global_multiplier = self.extrusion_global_multiplier
         start_at_layer = self.start_at_layer
@@ -1666,6 +2343,7 @@ class BrickLayersProcessor:
         bytes_received = 0
 
         special_accel_command = None
+        current_object = None
 
         # Extrusion Multipliers:
         extrusion_multiplier = extrusion_global_multiplier # keeping a separate name in case I want to change the extrusion_multiplier at some layers
@@ -1703,6 +2381,9 @@ class BrickLayersProcessor:
             #
             #   Settings header:
             #
+            self.detect_z_contouring_settings(line)
+            self.detect_print_sequence_setting(line)
+
             if still_in_header:
                 if line.startswith(";TYPE:Custom"):
                     still_in_header = False
@@ -1715,6 +2396,13 @@ class BrickLayersProcessor:
 
             #identify feature changes in current gcode line, also using the simulator on the previous line state:
             feature.parse_gcode_line(line)
+            if feature.current_object is not current_object:
+                self.last_internalperimeter_state = None
+                self.last_internalperimeter_xy_line = None
+                self.last_noninternalperimeter_state = current_state
+                self.last_noninternalperimeter_xy_line = None
+                self.last_travelled_gcode_line = None
+                current_object = feature.current_object
 
             if feature.current_object is not None:
                 #logger.info(f"Printing Object (cancel object): \"'{feature.current_object.name}'\"\n")
@@ -1722,7 +2410,7 @@ class BrickLayersProcessor:
 
             myline = from_gcode(line) # Data Structure containing the GCODE ("content") of the current line
             myline.object = feature.current_object
-
+            myline.layer = feature.layer
 
             if feature.layer == start_at_layer:
                 extrusion_multiplier = first_layer_multiplier
@@ -1773,7 +2461,11 @@ class BrickLayersProcessor:
                 # Needs to group the lines in Loops
                     
 
-                if feature.layer >= start_at_layer and feature.layer not in layers_to_ignore: # Allows the processor to ignore certain layers
+                if self.should_process_layer(
+                    feature.layer,
+                    layers_to_ignore,
+                    feature.current_object.name if feature.current_object is not None else None,
+                ): # Allows the processor to ignore certain layers
                     # If it got inside, this Inner Perimeter should be Brick-Layer Processed!
                     myline.previous = previous_state    # attach the previous simulated state to the line
                     myline.current = current_state      # attach the current  simulated state to the line
@@ -1865,17 +2557,27 @@ class BrickLayersProcessor:
                     ### Loop Depth detection (including loops that are orphaned - and surrounding holes)
                     moving_sequence = BrickLayersProcessor.calculate_loop_depth(group_perimeter)
     
+                    loop_contour_cache = {}
                     if not self.justcalculate:
                         for pos, to_move in enumerate(moving_sequence):
-                            if to_move:
-                                temp_list.append(group_perimeter[pos])
-                            else:
-                                kept_loops.append(group_perimeter[pos])
+                            candidate_loop = group_perimeter[pos]
+                            if to_move and self.loop_fits_next_layer(candidate_loop):
+                                is_contoured = (
+                                    self.z_contouring_enabled
+                                    and BrickLayersProcessor.loop_has_z_contouring(candidate_loop, feature.z)
+                                )
+                                loop_contour_cache[id(candidate_loop)] = is_contoured
+                                if not is_contoured:
+                                    temp_list.append(candidate_loop)
+                                    continue
+                            kept_loops.append(candidate_loop)
 
                         group_perimeter[:] = temp_list # puts back the loops that will be moved up
                         temp_list.clear()
                     else :
                         kept_loops[:] = group_perimeter
+
+                    kept_loops[:] = [loop for loop in kept_loops if loop]
 
                     # Reinsert the Loops that should remain at the normal height, but with an applied extrusion multiplier:
                     if len(kept_loops) > 0:
@@ -1883,9 +2585,46 @@ class BrickLayersProcessor:
                         concentric_group = 0
                         previous_concentric_group = 0
                         previous_loop = None
+                        last_kept_line = None
+                        last_calculated_state = None
                         
                         for loop_index, kept_loop in enumerate(kept_loops):
                             is_first_loop = (loop_index == 0)
+                            loop_is_contoured = loop_contour_cache.get(id(kept_loop))
+                            if loop_is_contoured is None:
+                                loop_is_contoured = (
+                                    self.z_contouring_enabled
+                                    and BrickLayersProcessor.loop_has_z_contouring(kept_loop, feature.z)
+                                )
+
+                            if loop_is_contoured:
+                                first_line = kept_loop[0]
+                                if is_first_loop:
+                                    buffer_lines.append(from_gcode(feature.internal_perimeter_type))
+                                    buffer_lines.append(from_gcode(f"{feature.const_layer_height}{feature.height}\n"))
+                                buffer_lines.extend(
+                                    self.travel_to(
+                                        first_line.previous,
+                                        simulator,
+                                        feature,
+                                        previous_loop,
+                                        first_line.previous if previous_loop is None else None,
+                                        first_line.previous.z,
+                                        first_line.object.name if first_line.object is not None else None,
+                                    )
+                                )
+                                if not first_line.previous.relative_extrusion:
+                                    buffer_lines.append(from_gcode("M82 ; BRICK: Preserve Z-contoured extrusion mode\n"))
+                                    buffer_lines.append(from_gcode(f"G92 E{first_line.previous.e} ; BRICK: Preserve Z-contoured extrusion position\n"))
+                                else:
+                                    buffer_lines.append(from_gcode("M83 ; BRICK: Preserve Z-contoured extrusion mode\n"))
+                                buffer_lines.extend(kept_loop)
+                                if not kept_loop[-1].current.relative_extrusion:
+                                    buffer_lines.append(from_gcode("M82 ; BRICK: Restore Z-contoured extrusion mode\n"))
+                                    buffer_lines.append(from_gcode(f"G92 E{kept_loop[-1].current.e} ; BRICK: Restore Z-contoured extrusion position\n"))
+                                previous_loop = kept_loop
+                                last_kept_line = kept_loop[-1]
+                                continue
 
                             for line_index, kept_line in enumerate(kept_loop):
                                 is_first_line = (line_index == 0)
@@ -1897,7 +2636,21 @@ class BrickLayersProcessor:
                                     if xy_line_to_adjust is not None and not xy_line_to_adjust.current.is_extruding:
                                         # This was breaking in some cases
                                         #xy_line_to_adjust.gcode = f"G1 X{kept_line.previous.x} Y{kept_line.previous.y} F{int(simulator.travel_speed)} ; BRICK: Travel Fix Level\n"
-                                        xy_line_to_adjust.update_xy(kept_line.previous.x, kept_line.previous.y) # BRICK Travel Fix
+                                        route = self.find_travel_route(
+                                            xy_line_to_adjust.previous,
+                                            kept_line.previous,
+                                            kept_line.object.name if kept_line.object is not None else None,
+                                        ) if xy_line_to_adjust.previous is not None else None
+                                        if route and len(route) > 1:
+                                            xy_line_to_adjust.update_xy(*route[1])
+                                            command = xy_line_to_adjust.gcode.partition(";")[0].rstrip()
+                                            xy_line_to_adjust.gcode = f"{command} ; BRICK: Orca Travel Waypoint\n"
+                                            extra_moves = self._travel_waypoint_moves(route[2:], simulator)
+                                            buffer_lines.extend(extra_moves)
+                                            if extra_moves:
+                                                self.last_internalperimeter_xy_line = extra_moves[-1]
+                                        else:
+                                            xy_line_to_adjust.update_xy(kept_line.previous.x, kept_line.previous.y)
                                         self.last_noninternalperimeter_xy_line = None
                                         #buffer_lines.append(from_gcode(f"G1 Z{feature.z} F{int(simulator.travel_speed)} ; BRICK: Z-Hop Down\n"))
                                     buffer_lines.append(from_gcode(feature.internal_perimeter_type))
@@ -1911,13 +2664,13 @@ class BrickLayersProcessor:
                                 if is_first_line:
                                     # Creates a Movement to reposition the head in the correct initial position:
                                     if previous_loop is not None:
-                                        buffer_lines.extend(self.travel_to(kept_line.previous, simulator, feature, previous_loop, None, feature.z))
+                                        buffer_lines.extend(self.travel_to(kept_line.previous, simulator, feature, previous_loop, None, feature.z, kept_line.object.name if kept_line.object is not None else None))
                                         #buffer_lines.extend(self.travel_to(kept_line.previous, simulator, feature, None, kept_line.previous, feature.z))
                                         pass
                                     else:
                                         #buffer_lines.append(from_gcode(f"G1 X{kept_line.previous.x} Y{kept_line.previous.y} F{int(simulator.travel_speed)} ; BRICK: Travel\n")) # Simple Move
                                         #buffer_lines.append(from_gcode(f"G1 F{int(kept_line.previous.f)} ; BRICK: Feed Rate\n")) # Simple Feed
-                                        buffer_lines.extend(self.travel_to(kept_line.previous, simulator, feature, None, kept_line.previous, feature.z))
+                                        buffer_lines.extend(self.travel_to(kept_line.previous, simulator, feature, None, kept_line.previous, feature.z, kept_line.object.name if kept_line.object is not None else None))
                                     # Enforce the Original Feed Rate of the Loop:
                                     buffer_lines.append(from_gcode(f"G1 F{int(kept_line.previous.f)} ; BRICK: Feed Rate\n"))
 
@@ -1927,18 +2680,22 @@ class BrickLayersProcessor:
                                 calculated_line = BrickLayersProcessor.new_line_from_multiplier(kept_line, extrusion_multiplier)
                                 buffer_lines.append(calculated_line)
 
-
+                            last_kept_line = kept_line
+                            last_calculated_state = calculated_line.current
 
                             previous_loop = kept_loop
                         
                             previous_concentric_group = concentric_group  # allows to identify when should RETRACT to another non-concentric region of the perimeter 
 
-                        if not kept_line.current.relative_extrusion:
+                        if last_kept_line is not None and not last_kept_line.current.relative_extrusion and last_calculated_state is not None:
                             # If the gcode was using absolute extrusion, insert an M82 to return to Absolute Extrusion
                             buffer_lines.append(from_gcode("M82 ; BRICK: Return to Absolute Extrusion\n"))
                             # Resets the correct absolute extrusion register for the next feature:
                             buffer_lines.append(from_gcode(f"G92 E{myline.previous.e} ; BRICK: Resets the Extruder absolute position\n"))
-                        self.last_internalperimeter_state = calculated_line.current
+                        if last_calculated_state is not None:
+                            self.last_internalperimeter_state = last_calculated_state
+                        elif last_kept_line is not None:
+                            self.last_internalperimeter_state = last_kept_line.current
                         #if  myline.previous.width != kept_line.current.width:
                         buffer_lines.append(from_gcode(f"{simulator.const_width}{myline.previous.width}\n"))   # For the Preview
                         buffer_lines.append(from_gcode(f"{feature.const_layer_height}{feature.height:.2f}\n")) # For the Preview
@@ -1949,10 +2706,25 @@ class BrickLayersProcessor:
                         # Clear the structure for deffered perimeters, ready for the next Perimeter:
                         kept_loops.clear() # Just to be sure, clear at the end
 
-                if feature.layer >= start_at_layer and feature.layer not in layers_to_ignore:
+                if self.should_process_layer(
+                    feature.layer,
+                    layers_to_ignore,
+                    myline.object.name if myline.object is not None else None,
+                ):
                     # Generates a movement to where the next feature should begin, based on the state calculated from simulating the state:
-                    # TODO: Perform the motion with a Retraction or even better: a Wipe
-                    buffer_lines.append(from_gcode(f"G1 X{myline.previous.x} Y{myline.previous.y} F{int(simulator.travel_speed)} ; BRICK: Calculated to next coordinate\n"))
+                    start_state = self.last_internalperimeter_state
+                    if start_state is None:
+                        start_state = self.last_noninternalperimeter_state
+                    if start_state is None:
+                        start_state = previous_state
+                    buffer_lines.extend(
+                        self._cached_travel_moves(
+                            start_state,
+                            myline.previous,
+                            simulator,
+                            myline.object.name if myline.object is not None else None,
+                        )
+                    )
                     buffer_lines.append(from_gcode(f"G1 F{int(myline.previous.f)} ; BRICK: Feed Rate\n")) # Simple Feed
             
                 if special_accel_command:
@@ -2014,6 +2786,7 @@ class BrickLayersProcessor:
 
                 self.last_noninternalperimeter_state = current_state
                 if simulator.moved_in_xy:
+                    myline.previous = previous_state
                     myline.current = current_state
                     self.last_noninternalperimeter_xy_line = myline
 
@@ -2195,6 +2968,12 @@ def main():
             expanded.update(range(start, end + 1))  # Include both start and end
         return expanded
 
+    def nonnegative_int(value):
+        parsed = int(value)
+        if parsed < 0:
+            raise argparse.ArgumentTypeError("The value must be zero or greater.")
+        return parsed
+
 
     parser = ErrorLoggingArgumentParser(
         description=f"""\
@@ -2252,6 +3031,9 @@ Argument names are case-insensitive, so:
                              " ignores layers 1 to 10 and also from 40 to 43\n\n"
                              "-ignoreLayersFromTo 1 5 10\n"
                              " generates an error\n\n")
+    parser.add_argument("-ignoreTopLayers", type=nonnegative_int, default=0,
+                        help="\nPreserves this many final layers of each object/instance.\n"
+                             "Default: 0\n\n")
     parser.add_argument("-enabled", type=int, choices=[0, 1], default=1, 
                         help="\nOptions:\n"
                                "0: Disable\n"
@@ -2384,7 +3166,8 @@ Argument names are case-insensitive, so:
             extrusion_global_multiplier=args_dict["extrusionmultiplier"],
             start_at_layer=args_dict["startatlayer"],
             layers_to_ignore=final_ignored_layers,
-            verbosity=verbosity
+            verbosity=verbosity,
+            top_layers_to_ignore=args_dict["ignoretoplayers"],
         )
         processor.experimental_arcflick = False
         processor.set_progress_callback(update_progress)  # Full-fledged terminal progress indicator
@@ -2417,6 +3200,7 @@ Argument names are case-insensitive, so:
             "Input Source"         : "Slicer" if is_uploading else "Command Line",
             "Starting at Layer"    : args_dict["startatlayer"],
             "Ignored Layers"       : final_ignored_layers,
+            "Ignored Top Layers"   : args_dict["ignoretoplayers"],
             "Extrusion Multiplier" : args_dict["extrusionmultiplier"]
         }
         processor.set_header_info(header_info)
@@ -2440,6 +3224,7 @@ Argument names are case-insensitive, so:
             print(" Extrusion Multiplier: ", args_dict["extrusionmultiplier"])
             print(" Layer to Start:       ", args_dict["startatlayer"])
             print(" Layers to Ignore:     ", final_ignored_layers)
+            print(" Top Layers to Ignore: ", args_dict["ignoretoplayers"])
             print(" Enabled:              ", args_dict["enabled"])
             print(" Verbosity:            ", args_dict["verbosity"])
             print(" Include Header:       ", "No" if args_dict["noheader"] else "Yes")
@@ -2453,6 +3238,15 @@ Argument names are case-insensitive, so:
         logger.debug(final_output_file)
 
         input_file_size = os.path.getsize(input_file)
+
+        with open(input_file, 'r', encoding="utf8", newline="", opener=gcode_opener) as envelope_file:
+            processor.surface_envelopes = processor.collect_surface_envelopes(envelope_file)
+        if processor.infill_first_enabled:
+            print(
+                "[WARNING] BrickLayers skipped because OrcaSlicer's 'Print infill first' is enabled. "
+                "Disable that setting to use BrickLayers.",
+                file=sys.stderr,
+            )
 
         if verbosity > 0:
             # Setup optional memory tracking
