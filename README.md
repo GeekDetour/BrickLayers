@@ -61,6 +61,9 @@ The plan, from the beginning, is to support ARC. But it's not completely done ye
 ### **Avoid Crossing Walls**
 BrickLayers records OrcaSlicer's non-extruding travel waypoints and wipe paths, excluding the first three layers and travel after the final extrusion. Waypoints are scoped to each object instance, and travel between objects is not reused as an intra-object route. With **By Layer** sequencing, BrickLayers wipes 3 mm along the outgoing path, lifts and retracts, then crosses directly to the next object. If a recorded network cannot connect a same-object travel, BrickLayers falls back to a direct travel, so Avoid Crossing Walls is not guaranteed for those unmatched routes.
 
+### **Preserve top layers**
+Use `-ignoreTopLayers N` to leave the final `N` layers of every object/instance unchanged by BrickLayers, including with **By Object** sequencing. For example, `-ignoreTopLayers 3` preserves the top three layers of each object; the default is `0`.
+
 ### **Binary G-code** on Prusa Slicer:
 You must **disable** `"Supports binary G-code"` in **Printers → General → Firmware** (Expert Mode)
 

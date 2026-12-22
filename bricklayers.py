@@ -928,10 +928,16 @@ class BrickLayersProcessor:
 
     Optimized for efficiency using **line-by-line processing**, for processing Big Gcode files
     """
-    def __init__(self, extrusion_global_multiplier: float = 1.05, start_at_layer: int = 3, layers_to_ignore = None, verbosity: int = 0, progress_callback: Optional[Callable[[dict], None]] = None):
+    def __init__(self, extrusion_global_multiplier: float = 1.05, start_at_layer: int = 3, layers_to_ignore = None, verbosity: int = 0, progress_callback: Optional[Callable[[dict], None]] = None, top_layers_to_ignore: int = 0):
         self.extrusion_global_multiplier = extrusion_global_multiplier
         self.start_at_layer = start_at_layer
         self.layers_to_ignore = layers_to_ignore
+        if top_layers_to_ignore < 0:
+            raise ValueError("top_layers_to_ignore cannot be negative")
+        self.top_layers_to_ignore = top_layers_to_ignore
+        self.last_layer_index = None
+        self.last_layer_to_process = None
+        self.last_layer_to_process_by_object = {}
         self.verbosity = verbosity
         self.progress_callback = progress_callback
         self.yield_objects = False
@@ -989,10 +995,25 @@ class BrickLayersProcessor:
         """Sets the progress callback function."""
         self.progress_callback = callback
 
+    def should_process_layer(self, layer, layers_to_ignore=(), object_name=None):
+        last_layer_to_process = self.last_layer_to_process
+        if object_name is not None:
+            last_layer_to_process = self.last_layer_to_process_by_object.get(
+                object_name, last_layer_to_process
+            )
+        return (
+            layer >= self.start_at_layer
+            and layer not in layers_to_ignore
+            and (last_layer_to_process is None or layer <= last_layer_to_process)
+        )
+
     def collect_surface_envelopes(self, gcode_stream):
         """Collect closed external-perimeter polygons, grouped by layer and object."""
         from array import array
 
+        self.last_layer_index = None
+        self.last_layer_to_process = None
+        self.last_layer_to_process_by_object.clear()
         self.travel_graph.clear()
         self.travel_graph_components.clear()
         self.travel_graph_bins.clear()
@@ -1010,6 +1031,8 @@ class BrickLayersProcessor:
         stopped_object_name = None
         first_print_layer = None
         first_print_layer_by_object = {}
+        last_print_layer_by_object = {}
+        last_print_layer = None
         last_extrusion_line = None
         object_graphs = {}
         ring = None
@@ -1051,8 +1074,10 @@ class BrickLayersProcessor:
             if is_motion and simulator.is_extruding and simulator.is_moving:
                 if first_print_layer is None:
                     first_print_layer = feature.layer
+                last_print_layer = feature.layer
                 if object_name is not None:
                     first_print_layer_by_object.setdefault(object_name, feature.layer)
+                    last_print_layer_by_object[object_name] = feature.layer
                 last_extrusion_line = line_number
 
             if (
@@ -1094,6 +1119,13 @@ class BrickLayersProcessor:
                 ring.extend((simulator.x, simulator.y))
 
         finish_ring()
+        self.last_layer_index = feature.layer if last_print_layer is None else last_print_layer
+        if self.top_layers_to_ignore:
+            self.last_layer_to_process = self.last_layer_index - self.top_layers_to_ignore
+            self.last_layer_to_process_by_object = {
+                object_name: layer - self.top_layers_to_ignore
+                for object_name, layer in last_print_layer_by_object.items()
+            }
         if first_print_layer is not None and last_extrusion_line is not None:
             startup_layer_count = 3
             for line_number, layer, object_name, start, end in travel_records:
@@ -2284,6 +2316,9 @@ class BrickLayersProcessor:
                 yield from gcode_stream
             return
 
+        if self.top_layers_to_ignore and self.last_layer_index is None:
+            raise RuntimeError("collect_surface_envelopes must run before processing top-layer exclusions")
+
         extrusion_global_multiplier = self.extrusion_global_multiplier
         start_at_layer = self.start_at_layer
         layers_to_ignore = self.layers_to_ignore
@@ -2426,7 +2461,11 @@ class BrickLayersProcessor:
                 # Needs to group the lines in Loops
                     
 
-                if feature.layer >= start_at_layer and feature.layer not in layers_to_ignore: # Allows the processor to ignore certain layers
+                if self.should_process_layer(
+                    feature.layer,
+                    layers_to_ignore,
+                    feature.current_object.name if feature.current_object is not None else None,
+                ): # Allows the processor to ignore certain layers
                     # If it got inside, this Inner Perimeter should be Brick-Layer Processed!
                     myline.previous = previous_state    # attach the previous simulated state to the line
                     myline.current = current_state      # attach the current  simulated state to the line
@@ -2667,7 +2706,11 @@ class BrickLayersProcessor:
                         # Clear the structure for deffered perimeters, ready for the next Perimeter:
                         kept_loops.clear() # Just to be sure, clear at the end
 
-                if feature.layer >= start_at_layer and feature.layer not in layers_to_ignore:
+                if self.should_process_layer(
+                    feature.layer,
+                    layers_to_ignore,
+                    myline.object.name if myline.object is not None else None,
+                ):
                     # Generates a movement to where the next feature should begin, based on the state calculated from simulating the state:
                     start_state = self.last_internalperimeter_state
                     if start_state is None:
@@ -2925,6 +2968,12 @@ def main():
             expanded.update(range(start, end + 1))  # Include both start and end
         return expanded
 
+    def nonnegative_int(value):
+        parsed = int(value)
+        if parsed < 0:
+            raise argparse.ArgumentTypeError("The value must be zero or greater.")
+        return parsed
+
 
     parser = ErrorLoggingArgumentParser(
         description=f"""\
@@ -2982,6 +3031,9 @@ Argument names are case-insensitive, so:
                              " ignores layers 1 to 10 and also from 40 to 43\n\n"
                              "-ignoreLayersFromTo 1 5 10\n"
                              " generates an error\n\n")
+    parser.add_argument("-ignoreTopLayers", type=nonnegative_int, default=0,
+                        help="\nPreserves this many final layers of each object/instance.\n"
+                             "Default: 0\n\n")
     parser.add_argument("-enabled", type=int, choices=[0, 1], default=1, 
                         help="\nOptions:\n"
                                "0: Disable\n"
@@ -3114,7 +3166,8 @@ Argument names are case-insensitive, so:
             extrusion_global_multiplier=args_dict["extrusionmultiplier"],
             start_at_layer=args_dict["startatlayer"],
             layers_to_ignore=final_ignored_layers,
-            verbosity=verbosity
+            verbosity=verbosity,
+            top_layers_to_ignore=args_dict["ignoretoplayers"],
         )
         processor.experimental_arcflick = False
         processor.set_progress_callback(update_progress)  # Full-fledged terminal progress indicator
@@ -3147,6 +3200,7 @@ Argument names are case-insensitive, so:
             "Input Source"         : "Slicer" if is_uploading else "Command Line",
             "Starting at Layer"    : args_dict["startatlayer"],
             "Ignored Layers"       : final_ignored_layers,
+            "Ignored Top Layers"   : args_dict["ignoretoplayers"],
             "Extrusion Multiplier" : args_dict["extrusionmultiplier"]
         }
         processor.set_header_info(header_info)
@@ -3170,6 +3224,7 @@ Argument names are case-insensitive, so:
             print(" Extrusion Multiplier: ", args_dict["extrusionmultiplier"])
             print(" Layer to Start:       ", args_dict["startatlayer"])
             print(" Layers to Ignore:     ", final_ignored_layers)
+            print(" Top Layers to Ignore: ", args_dict["ignoretoplayers"])
             print(" Enabled:              ", args_dict["enabled"])
             print(" Verbosity:            ", args_dict["verbosity"])
             print(" Include Header:       ", "No" if args_dict["noheader"] else "Yes")
